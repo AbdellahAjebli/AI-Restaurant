@@ -1,0 +1,12 @@
+# Configuration YOLO11 — Détection de l'état des tables (AI Restaurant)
+# Adapte `path` si ton dataset est placé ailleurs (ex. sur Google Colab : /content/dataset)
+
+path: ../datasets/table_states
+train: images/train
+val: images/val
+test: images/test
+
+names:
+  0: table_libre
+  1: table_occupee
+  2: table_sale

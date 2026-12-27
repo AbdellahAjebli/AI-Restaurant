@@ -15,8 +15,8 @@ Application web de **vision artificielle** pour surveiller l'occupation d'un res
 1. Installer Python 3.10+ (64 bits).
 2. Cloner le dépôt :
    ```bash
-   git clone https://github.com/TON-UTILISATEUR/AI_Restaurant.git
-   cd AI_Restaurant
+   git clone https://github.com/AbdellahAjebli/AI-Restaurant.git
+   cd AI-Restaurant
    ```
 3. Placer une vidéo de test dans `data/` (ex. `data/restaurant.mp4`) **ou** l'importer directement depuis l'interface web.
 4. Double-cliquer sur `run.bat` (crée `.venv`, installe les dépendances si besoin et lance le serveur).
@@ -35,6 +35,14 @@ AI_Restaurant/
 │   ├── index.html       # Dashboard web + éditeur de zones
 │   ├── style.css
 │   └── dashboard.js
+├── training/
+│   ├── extract_frames.py                 # Extraction d'images sans doublons
+│   ├── split_dataset.py                  # Split train/val/test + stats classes
+│   ├── train_local.py                    # Entraînement GPU local
+│   ├── evaluate_model.py                 # Évaluation mAP & benchmark FPS
+│   ├── data.yaml                         # Config des 3 classes YOLO11
+│   ├── AI_Restaurant_Training_Colab.ipynb # Notebook GPU prêt à lancer
+│   └── GUIDE_COMPLET_A_Z.md              # Guide complet & plan du rapport
 ├── data/                # Vidéos de test & base SQLite (ignorés par Git)
 ├── models/              # Futur modèle entraîné best.pt (ignoré par Git)
 ├── config.json          # Paramètres IA & polygones des tables
@@ -42,8 +50,10 @@ AI_Restaurant/
 └── run.bat
 ```
 
-## Prochaines étapes (entraînement personnalisé)
-- Extraire des images depuis des vidéos de restaurant réelles.
-- Annoter les 3 classes : `table_libre`, `table_occupee`, `table_sale`.
-- Entraîner YOLO11 (sur Google Colab GPU) pour produire `models/best.pt`.
-- Activer le mode `table_states` dans **Paramètres IA** et évaluer (`mAP@50`, `Precision`, `Recall`, matrice de confusion).
+## Entraînement personnalisé (de A à Z)
+Suis le guide détaillé dans **[training/GUIDE_COMPLET_A_Z.md](training/GUIDE_COMPLET_A_Z.md)** :
+1. Extraire des images depuis tes vidéos (`training/extract_frames.py`).
+2. Annoter les 3 classes (`table_libre`, `table_occupee`, `table_sale`) sur Roboflow ou CVAT.
+3. Entraîner YOLO11 sur Google Colab avec `training/AI_Restaurant_Training_Colab.ipynb`.
+4. Placer `best.pt` dans `models/` et activer le mode `table_states` dans **Paramètres IA**.
+5. Lancer `training/evaluate_model.py` pour obtenir les chiffres du rapport (`mAP@50`, `Precision`, `Recall`, FPS).

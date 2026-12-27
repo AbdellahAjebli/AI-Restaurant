@@ -1,0 +1,15 @@
+{
+  "timestamp": "2026-12-27T23:23:54",
+  "model": "yolo11n.pt",
+  "device": "cpu",
+  "torch_cuda": false,
+  "video_benchmark": {
+    "video": "restaurant.mp4",
+    "frames_tested": 12,
+    "imgsz": 480,
+    "device": "cpu",
+    "avg_latency_ms": 93.19,
+    "avg_fps": 10.73,
+    "avg_detections_per_frame": 25.17
+  }
+}
