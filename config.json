@@ -1,0 +1,40 @@
+{
+  "model": "yolo11n.pt",
+  "model_mode": "persons_zones",
+  "device": "auto",
+  "confidence": 0.35,
+  "imgsz": 640,
+  "loop_video": true,
+  "anchor": "bottom",
+  "min_presence_seconds": 2.5,
+  "exit_grace_seconds": 2.5,
+  "heatmap_alpha": 0.65,
+  "heatmap_blur": 51,
+  "state_classes": {
+    "free": ["table_libre", "libre", "free", "empty"],
+    "occupied": ["table_occupee", "occupee", "occupied", "busy"],
+    "dirty": ["table_sale", "sale", "dirty", "a_nettoyer", "cleanup"]
+  },
+  "tables": [
+    {
+      "id": "T1",
+      "name": "Table 1",
+      "polygon": [[0.08, 0.2], [0.38, 0.2], [0.38, 0.55], [0.08, 0.55]]
+    },
+    {
+      "id": "T2",
+      "name": "Table 2",
+      "polygon": [[0.55, 0.2], [0.88, 0.2], [0.88, 0.55], [0.55, 0.55]]
+    },
+    {
+      "id": "T3",
+      "name": "Table 3",
+      "polygon": [[0.08, 0.65], [0.38, 0.65], [0.38, 0.92], [0.08, 0.92]]
+    },
+    {
+      "id": "T4",
+      "name": "Table 4",
+      "polygon": [[0.55, 0.65], [0.88, 0.65], [0.88, 0.92], [0.55, 0.92]]
+    }
+  ]
+}

@@ -1,0 +1,629 @@
+from collections import deque
+import json
+import threading
+import time
+from pathlib import Path
+
+import cv2
+import numpy as np
+import torch
+from ultralytics import YOLO
+
+from app import database
+
+ROOT = Path(__file__).resolve().parents[1]
+CONFIG_PATH = ROOT / "config.json"
+
+DEFAULT_CONFIG = {
+    "model": "yolo11n.pt",
+    "model_mode": "persons_zones",
+    "device": "auto",
+    "confidence": 0.35,
+    "imgsz": 640,
+    "loop_video": True,
+    "anchor": "bottom",
+    "min_presence_seconds": 2.5,
+    "exit_grace_seconds": 2.5,
+    "heatmap_alpha": 0.65,
+    "heatmap_blur": 51,
+    "state_classes": {
+        "free": ["table_libre", "libre", "free", "empty"],
+        "occupied": ["table_occupee", "occupee", "occupied", "busy"],
+        "dirty": ["table_sale", "sale", "dirty", "a_nettoyer", "cleanup"],
+    },
+    "tables": [],
+}
+
+
+def _safe_blur_kernel(val):
+    k = max(3, int(val or 51))
+    return k if k % 2 == 1 else k + 1
+
+
+def _resolve_device(choice):
+    c = str(choice or "auto").strip().lower()
+    if c == "auto":
+        return "0" if torch.cuda.is_available() else "cpu"
+    return c
+
+
+class Vision:
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.cfg = self._load_config()
+        self.model = None
+        self.loaded_model_name = None
+        self.cap = None
+        self.thread = None
+        self.running = False
+        self.video_mode = False
+        self.frame = None
+        self.raw_frame = None
+        self.heat = None
+        self.error = ""
+        self.source = "Arrêté"
+        self.last_kind = "video"
+        self.last_value = "data/restaurant.mp4"
+        self.fps = 0.0
+        self.unique_ids = set()
+        self.timeline = deque(maxlen=60)
+        self.last_timeline_ts = 0.0
+        self.stats = {
+            "people": 0,
+            "unique_people": 0,
+            "occupied_tables": 0,
+            "free_tables": 0,
+            "dirty_tables": 0,
+            "total_tables": 0,
+            "occupancy_rate": 0.0,
+            "fps": 0.0,
+            "model_mode": self.cfg.get("model_mode", "persons_zones"),
+            "device": _resolve_device(self.cfg.get("device", "auto")),
+            "tables": [],
+            "timeline": [],
+        }
+        self.sessions = {}
+        self.started = {}
+        self.session_started_ts = {}
+        self.last_seen = {}
+        self.pending_since = {}
+        self.states = {}
+
+    def _load_config(self):
+        cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+        if CONFIG_PATH.exists():
+            loaded = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            cfg.update(loaded)
+            if "state_classes" in loaded and isinstance(loaded["state_classes"], dict):
+                merged = json.loads(json.dumps(DEFAULT_CONFIG["state_classes"]))
+                merged.update(loaded["state_classes"])
+                cfg["state_classes"] = merged
+        return cfg
+
+    def _save_config(self):
+        tmp = CONFIG_PATH.with_suffix(".json.tmp")
+        tmp.write_text(
+            json.dumps(self.cfg, indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        tmp.replace(CONFIG_PATH)
+
+    def get_config(self):
+        with self.lock:
+            return json.loads(json.dumps(self.cfg))
+
+    def update_tables(self, tables):
+        cleaned = []
+        for idx, t in enumerate(tables, start=1):
+            poly = t.get("polygon", [])
+            if len(poly) < 3:
+                raise ValueError(f"La table {t.get('name') or idx} doit avoir au moins 3 points.")
+            norm_poly = []
+            for pt in poly:
+                x = max(0.0, min(1.0, float(pt[0])))
+                y = max(0.0, min(1.0, float(pt[1])))
+                norm_poly.append([round(x, 4), round(y, 4)])
+            tid = str(t.get("id") or f"T{idx}").strip() or f"T{idx}"
+            name = str(t.get("name") or f"Table {idx}").strip() or f"Table {idx}"
+            cleaned.append({"id": tid, "name": name, "polygon": norm_poly})
+        with self.lock:
+            valid_ids = {t["id"] for t in cleaned}
+            for tid in list(self.sessions.keys()):
+                if tid not in valid_ids:
+                    database.finish(self.sessions.pop(tid), self.started.pop(tid, ""))
+                    self.session_started_ts.pop(tid, None)
+                    self.states.pop(tid, None)
+                    self.last_seen.pop(tid, None)
+                    self.pending_since.pop(tid, None)
+            self.cfg["tables"] = cleaned
+            self._save_config()
+            return json.loads(json.dumps(cleaned))
+
+    def update_settings(self, updates):
+        with self.lock:
+            if "model" in updates and str(updates["model"]).strip():
+                self.cfg["model"] = str(updates["model"]).strip()
+            if "model_mode" in updates:
+                mode = str(updates["model_mode"]).strip()
+                if mode not in ("persons_zones", "table_states"):
+                    raise ValueError("Mode de modèle invalide.")
+                self.cfg["model_mode"] = mode
+            if "device" in updates:
+                self.cfg["device"] = str(updates["device"]).strip() or "auto"
+            if "confidence" in updates:
+                self.cfg["confidence"] = round(max(0.05, min(0.95, float(updates["confidence"]))), 2)
+            if "imgsz" in updates:
+                val = int(updates["imgsz"])
+                val = max(256, min(1280, (val // 32) * 32))
+                self.cfg["imgsz"] = val
+            if "loop_video" in updates:
+                self.cfg["loop_video"] = bool(updates["loop_video"])
+            if "anchor" in updates:
+                anchor = str(updates["anchor"]).strip()
+                if anchor not in ("bottom", "center"):
+                    raise ValueError("Point d'ancrage invalide.")
+                self.cfg["anchor"] = anchor
+            if "min_presence_seconds" in updates:
+                self.cfg["min_presence_seconds"] = round(max(0.0, min(60.0, float(updates["min_presence_seconds"]))), 1)
+            if "exit_grace_seconds" in updates:
+                self.cfg["exit_grace_seconds"] = round(max(0.0, min(60.0, float(updates["exit_grace_seconds"]))), 1)
+            if "heatmap_alpha" in updates:
+                self.cfg["heatmap_alpha"] = round(max(0.1, min(1.0, float(updates["heatmap_alpha"]))), 2)
+            if "heatmap_blur" in updates:
+                self.cfg["heatmap_blur"] = _safe_blur_kernel(updates["heatmap_blur"])
+            self._save_config()
+            return self.get_config()
+
+    def _close_all_sessions(self):
+        with self.lock:
+            for tid in list(self.sessions.keys()):
+                sid = self.sessions.pop(tid)
+                stamp = self.started.pop(tid, "")
+                database.finish(sid, stamp)
+            self.session_started_ts.clear()
+            self.last_seen.clear()
+            self.pending_since.clear()
+            self.states.clear()
+
+    def _reset_tracker(self):
+        try:
+            predictor = getattr(self.model, "predictor", None)
+            if predictor is not None and hasattr(predictor, "trackers"):
+                for tr in predictor.trackers:
+                    if hasattr(tr, "reset"):
+                        tr.reset()
+        except Exception:
+            pass
+
+    def _ensure_model(self, model_name):
+        if self.model is not None and self.loaded_model_name == model_name:
+            return self.model
+        candidate = Path(model_name)
+        if not candidate.is_absolute():
+            local = ROOT / candidate
+            if local.exists():
+                candidate = local
+        self.model = YOLO(str(candidate))
+        self.loaded_model_name = model_name
+        return self.model
+
+    def start(self, kind, value=""):
+        self.stop()
+        with self.lock:
+            self.error = ""
+            self.frame = None
+            self.raw_frame = None
+            self.heat = None
+            self.fps = 0.0
+            self.unique_ids.clear()
+            self.timeline.clear()
+            self.last_timeline_ts = 0.0
+            self.last_kind = kind
+            self.last_value = value
+
+        if kind == "video":
+            p = Path(value.strip() or "data/restaurant.mp4")
+            if not p.is_absolute():
+                p = ROOT / p
+            p = p.resolve()
+            if not p.is_file():
+                self.error = f"Fichier vidéo introuvable : {p}"
+                raise RuntimeError(self.error)
+            cap = cv2.VideoCapture(str(p))
+            self.source = f"Vidéo : {p.name}"
+            self.video_mode = True
+        elif kind == "webcam":
+            cap = cv2.VideoCapture(int(value or 0))
+            self.source = f"Webcam ({value or 0})"
+            self.video_mode = False
+        elif kind == "phone":
+            if not value.strip():
+                raise ValueError("Saisis l'URL du flux vidéo du téléphone.")
+            cap = cv2.VideoCapture(value.strip())
+            self.source = "Téléphone IP"
+            self.video_mode = False
+        else:
+            raise ValueError("Source inconnue.")
+
+        if not cap.isOpened():
+            cap.release()
+            self.error = "Impossible d'ouvrir la source. Vérifie le chemin, la caméra ou l'URL."
+            raise RuntimeError(self.error)
+
+        self.cap = cap
+        self._close_all_sessions()
+        self.running = True
+        self.thread = threading.Thread(target=self.loop, daemon=True)
+        self.thread.start()
+
+    def stop(self):
+        self.running = False
+        if self.thread and self.thread.is_alive():
+            self.thread.join(timeout=3)
+        if self.cap:
+            self.cap.release()
+            self.cap = None
+        self._close_all_sessions()
+        self.fps = 0.0
+
+    def _classify_table_state(self, label, state_classes):
+        norm = str(label or "").strip().lower()
+        for state, names in state_classes.items():
+            if norm in [str(n).strip().lower() for n in names]:
+                return state
+        if "dirty" in norm or "sale" in norm or "clean" in norm:
+            return "dirty"
+        if "occ" in norm or "busy" in norm:
+            return "occupied"
+        if "free" in norm or "libre" in norm or "empty" in norm:
+            return "free"
+        return "free"
+
+    def _draw_label(self, img, text, origin, color, scale=0.52):
+        h, w = img.shape[:2]
+        x, y = int(origin[0]), int(origin[1])
+        (tw, th), baseline = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, scale, 2)
+        x = max(4, min(w - tw - 8, x))
+        y = max(th + 8, min(h - baseline - 4, y))
+        cv2.rectangle(img, (x - 3, y - th - 5), (x + tw + 5, y + baseline + 3), (12, 18, 30), -1)
+        cv2.putText(img, text, (x, y), cv2.FONT_HERSHEY_SIMPLEX, scale, color, 2, cv2.LINE_AA)
+
+    def _update_session_state(self, tid, present, now, min_presence, exit_grace):
+        old = self.states.get(tid, False)
+        pending = False
+        if present:
+            self.last_seen[tid] = now
+            if not old:
+                start_pending = self.pending_since.setdefault(tid, now)
+                if now - start_pending >= min_presence:
+                    sid, stamp = database.start(tid)
+                    self.sessions[tid] = sid
+                    self.started[tid] = stamp
+                    self.session_started_ts[tid] = now
+                    self.pending_since.pop(tid, None)
+                    self.states[tid] = True
+                    return True, False, 0
+                pending = True
+                return False, True, int(now - start_pending)
+            return True, False, int(now - self.session_started_ts.get(tid, now))
+
+        self.pending_since.pop(tid, None)
+        if old:
+            if now - self.last_seen.get(tid, 0) < exit_grace:
+                return True, False, int(now - self.session_started_ts.get(tid, now))
+            if tid in self.sessions:
+                database.finish(self.sessions.pop(tid), self.started.pop(tid, ""))
+            self.session_started_ts.pop(tid, None)
+        self.states[tid] = False
+        return False, pending, 0
+
+    def loop(self):
+        try:
+            prev_ts = time.perf_counter()
+            while self.running:
+                ok, frame = self.cap.read()
+                if not ok or frame is None:
+                    if self.video_mode and self.get_config().get("loop_video", True):
+                        self._close_all_sessions()
+                        self._reset_tracker()
+                        self.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                        ok, frame = self.cap.read()
+                    if not ok or frame is None:
+                        self.error = "Aucune image disponible : la vidéo est vide, illisible ou arrivée à sa fin."
+                        self.running = False
+                        break
+
+                cfg = self.get_config()
+                model_name = cfg.get("model", "yolo11n.pt")
+                model_mode = cfg.get("model_mode", "persons_zones")
+                device = _resolve_device(cfg.get("device", "auto"))
+                conf = float(cfg.get("confidence", 0.35))
+                imgsz = int(cfg.get("imgsz", 640))
+                anchor = cfg.get("anchor", "bottom")
+                min_presence = float(cfg.get("min_presence_seconds", 2.5))
+                exit_grace = float(cfg.get("exit_grace_seconds", 2.5))
+
+                model = self._ensure_model(model_name)
+
+                h, w = frame.shape[:2]
+                if self.heat is None or self.heat.shape != (h, w):
+                    self.heat = np.zeros((h, w), np.float32)
+
+                heat_radius = max(8, min(w, h) // 48)
+                now = time.time()
+                out = frame.copy()
+                table_data = []
+                people_count = 0
+                occupied = 0
+                dirty = 0
+
+                if model_mode == "table_states":
+                    result = model.track(
+                        frame,
+                        persist=True,
+                        conf=conf,
+                        imgsz=imgsz,
+                        device=device,
+                        verbose=False,
+                    )[0]
+                    state_classes = cfg.get("state_classes", DEFAULT_CONFIG["state_classes"])
+                    names = result.names or {}
+                    active_ids = set()
+                    if result.boxes is not None and result.boxes.xyxy is not None:
+                        boxes = result.boxes.xyxy.cpu().numpy()
+                        classes = result.boxes.cls.int().cpu().tolist() if result.boxes.cls is not None else [0] * len(boxes)
+                        confs = result.boxes.conf.cpu().tolist() if result.boxes.conf is not None else [0.0] * len(boxes)
+                        ids = result.boxes.id.int().cpu().tolist() if result.boxes.id is not None else list(range(1, len(boxes) + 1))
+                        for b, cls_id, score, tid_num in zip(boxes, classes, confs, ids):
+                            x1, y1, x2, y2 = map(int, b)
+                            label = names.get(cls_id, str(cls_id))
+                            state = self._classify_table_state(label, state_classes)
+                            tid = f"AUTO-{tid_num}"
+                            active_ids.add(tid)
+                            if state == "occupied":
+                                is_busy, pending, dur = self._update_session_state(
+                                    tid, True, now, min_presence, exit_grace
+                                )
+                                color = (40, 60, 240)
+                                status_text = f"OCCUPEE ({dur}s)" if is_busy else "OCCUPEE..."
+                                occupied += 1
+                                cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
+                                cv2.circle(self.heat, (cx, cy), heat_radius, 1.0, -1)
+                            elif state == "dirty":
+                                is_busy, pending, dur = self._update_session_state(
+                                    tid, False, now, min_presence, exit_grace
+                                )
+                                color = (0, 175, 255)
+                                status_text = "A NETTOYER"
+                                dirty += 1
+                            else:
+                                is_busy, pending, dur = self._update_session_state(
+                                    tid, False, now, min_presence, exit_grace
+                                )
+                                color = (50, 210, 90)
+                                status_text = "LIBRE"
+
+                            cv2.rectangle(out, (x1, y1), (x2, y2), color, 3)
+                            self._draw_label(out, f"Table {tid_num} · {status_text} {int(score*100)}%", (x1, y1 - 6), color)
+                            table_data.append(
+                                {
+                                    "id": tid,
+                                    "name": f"Table {tid_num}",
+                                    "state": state,
+                                    "occupied": state == "occupied",
+                                    "pending": False,
+                                    "people": 1 if state == "occupied" else 0,
+                                    "duration_seconds": dur,
+                                }
+                            )
+                    # Close stale auto sessions
+                    for tid in list(self.sessions.keys()):
+                        if tid.startswith("AUTO-") and tid not in active_ids:
+                            self._update_session_state(tid, False, now, min_presence, exit_grace)
+                    people_count = occupied
+                else:
+                    result = model.track(
+                        frame,
+                        persist=True,
+                        classes=[0],
+                        conf=conf,
+                        imgsz=imgsz,
+                        device=device,
+                        verbose=False,
+                    )[0]
+                    positions = []
+                    if result.boxes is not None and result.boxes.xyxy is not None:
+                        boxes = result.boxes.xyxy.cpu().numpy()
+                        ids = (
+                            result.boxes.id.int().cpu().tolist()
+                            if result.boxes.id is not None
+                            else [None] * len(boxes)
+                        )
+                        for b, tid in zip(boxes, ids):
+                            x1, y1, x2, y2 = map(int, b)
+                            cx = (x1 + x2) // 2
+                            cy = (y1 + y2) // 2
+                            ax, ay = (cx, y2 - 4) if anchor == "bottom" else (cx, cy)
+                            positions.append((ax, ay))
+                            if tid is not None:
+                                self.unique_ids.add(int(tid))
+                            cv2.rectangle(out, (x1, y1), (x2, y2), (55, 214, 163), 2)
+                            cv2.circle(out, (max(0, min(w - 1, ax)), max(0, min(h - 1, ay))), 4, (0, 230, 255), -1)
+                            lbl = f"ID {tid}" if tid is not None else "Personne"
+                            self._draw_label(out, lbl, (x1, y1 - 6), (55, 214, 163), 0.48)
+                            if 0 <= ax < w and 0 <= ay < h:
+                                cv2.circle(self.heat, (ax, ay), heat_radius, 1.0, -1)
+
+                    people_count = len(positions)
+                    for t in cfg.get("tables", []):
+                        raw_poly = t.get("polygon", [])
+                        if len(raw_poly) < 3:
+                            continue
+                        poly = np.array([[int(x * w), int(y * h)] for x, y in raw_poly], np.int32)
+                        count = sum(
+                            cv2.pointPolygonTest(poly, (float(px), float(py)), False) >= 0
+                            for px, py in positions
+                        )
+                        tid = t["id"]
+                        is_busy, pending, dur = self._update_session_state(
+                            tid, count > 0, now, min_presence, exit_grace
+                        )
+                        if is_busy:
+                            occupied += 1
+                            color = (45, 70, 245)
+                            state = "occupied"
+                            status_txt = f"OCCUPEE ({dur}s)"
+                        elif pending:
+                            color = (0, 190, 255)
+                            state = "pending"
+                            status_txt = f"CONFIRM. {dur}s"
+                        else:
+                            color = (55, 214, 100)
+                            state = "free"
+                            status_txt = "LIBRE"
+
+                        overlay = out.copy()
+                        cv2.fillPoly(overlay, [poly], color)
+                        cv2.addWeighted(overlay, 0.14, out, 0.86, 0, out)
+                        cv2.polylines(out, [poly], True, color, 3)
+                        self._draw_label(
+                            out,
+                            f"{t['name']} · {status_txt} ({count})",
+                            (poly[0][0], poly[0][1] - 6),
+                            color,
+                            0.5,
+                        )
+                        table_data.append(
+                            {
+                                "id": tid,
+                                "name": t["name"],
+                                "state": state,
+                                "occupied": bool(is_busy),
+                                "pending": bool(pending),
+                                "people": int(count),
+                                "duration_seconds": int(dur),
+                            }
+                        )
+
+                now_perf = time.perf_counter()
+                dt = max(1e-4, now_perf - prev_ts)
+                prev_ts = now_perf
+                inst_fps = 1.0 / dt
+                self.fps = inst_fps if self.fps == 0 else (self.fps * 0.8 + inst_fps * 0.2)
+
+                total = len(table_data)
+                free_tables = max(0, total - occupied - dirty)
+                rate = round(100.0 * occupied / total, 1) if total else 0.0
+
+                self._draw_label(
+                    out,
+                    f"Personnes: {people_count}  |  Occupees: {occupied}/{total}  |  {self.fps:.1f} FPS",
+                    (12, 28),
+                    (0, 235, 255),
+                    0.62,
+                )
+
+                if now - self.last_timeline_ts >= 2.0:
+                    self.timeline.append(
+                        {
+                            "t": time.strftime("%H:%M:%S"),
+                            "rate": rate,
+                            "people": people_count,
+                            "occupied": occupied,
+                        }
+                    )
+                    self.last_timeline_ts = now
+
+                with self.lock:
+                    self.raw_frame = frame.copy()
+                    self.frame = out
+                    self.stats = {
+                        "people": int(people_count),
+                        "unique_people": len(self.unique_ids),
+                        "occupied_tables": int(occupied),
+                        "free_tables": int(free_tables),
+                        "dirty_tables": int(dirty),
+                        "total_tables": int(total),
+                        "occupancy_rate": rate,
+                        "fps": round(self.fps, 1),
+                        "model_mode": model_mode,
+                        "device": device,
+                        "tables": table_data,
+                        "timeline": list(self.timeline),
+                    }
+                time.sleep(0.005)
+        except Exception as e:
+            self.error = f"Erreur pendant le traitement vidéo : {e}"
+            self.running = False
+        finally:
+            self._close_all_sessions()
+
+    def _render_heatmap(self):
+        if self.heat is None or self.raw_frame is None:
+            return None
+        cfg = self.cfg
+        alpha = float(cfg.get("heatmap_alpha", 0.65))
+        blur_k = _safe_blur_kernel(cfg.get("heatmap_blur", 51))
+        max_val = float(self.heat.max())
+        if max_val <= 0:
+            return self.raw_frame.copy()
+        norm = np.clip((self.heat / max_val) * 255.0, 0, 255).astype(np.uint8)
+        blurred = cv2.GaussianBlur(norm, (blur_k, blur_k), 0)
+        bmax = float(blurred.max())
+        if bmax > 0:
+            blurred = np.clip((blurred / bmax) * 255.0, 0, 255).astype(np.uint8)
+        colored = cv2.applyColorMap(blurred, cv2.COLORMAP_JET)
+        weight = (blurred.astype(np.float32) / 255.0) * alpha
+        weight = np.where(blurred > 12, weight, 0.0)[..., None]
+        blended = self.raw_frame.astype(np.float32) * (1.0 - weight) + colored.astype(np.float32) * weight
+        return np.clip(blended, 0, 255).astype(np.uint8)
+
+    def jpeg(self, heat=False):
+        with self.lock:
+            if not self.running:
+                return None
+            img = self._render_heatmap() if heat else self.frame
+            if img is None:
+                return None
+            ok, b = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
+            if not ok:
+                self.error = "Impossible d'encoder l'image en JPEG."
+                return None
+            return b.tobytes()
+
+    def editor_frame_jpeg(self, video_path=""):
+        with self.lock:
+            if self.raw_frame is not None:
+                ok, b = cv2.imencode(".jpg", self.raw_frame, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+                if ok:
+                    return b.tobytes()
+        candidate = video_path.strip() or self.last_value or "data/restaurant.mp4"
+        p = Path(candidate)
+        if not p.is_absolute():
+            p = ROOT / p
+        p = p.resolve()
+        if not p.is_file():
+            return None
+        cap = cv2.VideoCapture(str(p))
+        if not cap.isOpened():
+            cap.release()
+            return None
+        ok, frame = cap.read()
+        cap.release()
+        if not ok or frame is None:
+            return None
+        ok, b = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+        return b.tobytes() if ok else None
+
+    def snapshot(self):
+        with self.lock:
+            return {
+                **self.stats,
+                "running": self.running,
+                "error": self.error,
+                "source": self.source,
+                "frame_ready": self.frame is not None,
+            }
+
+
+vision = Vision()

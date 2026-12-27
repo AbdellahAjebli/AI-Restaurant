@@ -1,0 +1,37 @@
+# Python / Environnement virtuel
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# Base de données locale et données lourdes
+data/*.db
+data/*.db-journal
+data/*.db-wal
+data/*.db-shm
+data/*.mp4
+data/*.avi
+data/*.mov
+data/*.mkv
+data/*.webm
+
+# Modèles & sorties d'entraînement YOLO (lourds)
+*.pt
+runs/
+datasets/
+
+# Fichiers temporaires / IDE / OS
+*.log
+*.tmp
+.env
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# Garder les dossiers vides
+!data/.gitkeep
+!models/.gitkeep
