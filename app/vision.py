@@ -10,6 +10,7 @@ import torch
 from ultralytics import YOLO
 
 from app import database
+from app.staff import STAFF_LABEL, StaffFilter, only_staff_at, person_crop
 from app.table_tracker import TableRegistry
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -26,6 +27,10 @@ DEFAULT_CONFIG = {
     "min_presence_seconds": 2.5,
     "exit_grace_seconds": 2.5,
     "lost_table_seconds": 20.0,
+    "ignore_staff": True,
+    "staff_model": "models/personnel.pt",
+    "staff_threshold": 0.5,
+    "person_model": "yolo11n.pt",
     "heatmap_alpha": 0.65,
     "heatmap_blur": 51,
     "state_classes": {
@@ -72,6 +77,7 @@ class Vision:
         self.last_timeline_ts = 0.0
         self.stats = {
             "people": 0,
+            "staff": 0,
             "unique_people": 0,
             "occupied_tables": 0,
             "free_tables": 0,
@@ -91,6 +97,9 @@ class Vision:
         self.pending_since = {}
         self.states = {}
         self.registry = TableRegistry()
+        self.staff_filter = StaffFilter()
+        self.staff_model = None
+        self.person_model = None
 
     def _load_config(self):
         cfg = json.loads(json.dumps(DEFAULT_CONFIG))
@@ -172,6 +181,10 @@ class Vision:
                 self.cfg["exit_grace_seconds"] = round(max(0.0, min(60.0, float(updates["exit_grace_seconds"]))), 1)
             if "lost_table_seconds" in updates:
                 self.cfg["lost_table_seconds"] = round(max(0.0, min(600.0, float(updates["lost_table_seconds"]))), 1)
+            if "ignore_staff" in updates:
+                self.cfg["ignore_staff"] = bool(updates["ignore_staff"])
+            if "staff_threshold" in updates:
+                self.cfg["staff_threshold"] = round(max(0.1, min(0.95, float(updates["staff_threshold"]))), 2)
             if "heatmap_alpha" in updates:
                 self.cfg["heatmap_alpha"] = round(max(0.1, min(1.0, float(updates["heatmap_alpha"]))), 2)
             if "heatmap_blur" in updates:
@@ -191,14 +204,17 @@ class Vision:
             self.states.clear()
 
     def _reset_tracker(self):
-        try:
-            predictor = getattr(self.model, "predictor", None)
-            if predictor is not None and hasattr(predictor, "trackers"):
-                for tr in predictor.trackers:
-                    if hasattr(tr, "reset"):
-                        tr.reset()
-        except Exception:
-            pass
+        for model in (self.model, self.person_model):
+            try:
+                predictor = getattr(model, "predictor", None)
+                if predictor is not None and hasattr(predictor, "trackers"):
+                    for tr in predictor.trackers:
+                        if hasattr(tr, "reset"):
+                            tr.reset()
+            except Exception:
+                pass
+        # Les numéros de suivi repartent de zéro : l'ancien classement ne vaut plus.
+        self.staff_filter = StaffFilter()
 
     def _ensure_model(self, model_name):
         if self.model is not None and self.loaded_model_name == model_name:
@@ -211,6 +227,38 @@ class Vision:
         self.model = YOLO(str(candidate))
         self.loaded_model_name = model_name
         return self.model
+
+    def _load_side_model(self, name):
+        path = ROOT / name
+        return YOLO(str(path if path.exists() else name))
+
+    def _track_people(self, model, frame, conf, imgsz, device):
+        """Renvoie [(boîte en pixels, numéro de suivi ou None)]."""
+        result = model.track(
+            frame, persist=True, classes=[0], conf=conf, imgsz=imgsz, device=device, verbose=False
+        )[0]
+        if result.boxes is None or result.boxes.xyxy is None:
+            return []
+        boxes = result.boxes.xyxy.cpu().tolist()
+        ids = result.boxes.id.int().cpu().tolist() if result.boxes.id is not None else [None] * len(boxes)
+        return list(zip(boxes, ids))
+
+    def _score_staff(self, frame, people, cfg, device, now):
+        """Juge l'apparence des personnes suivies, quelques fois par seconde au plus."""
+        staff_path = ROOT / cfg.get("staff_model", DEFAULT_CONFIG["staff_model"])
+        if not staff_path.is_file():
+            return
+        todo = [(box, tid) for box, tid in people if tid is not None and self.staff_filter.needs_score(tid, now)]
+        if not todo:
+            return
+        if self.staff_model is None:
+            self.staff_model = YOLO(str(staff_path))
+        crops = [person_crop(frame, box) for box, _ in todo]
+        results = self.staff_model.predict(crops, imgsz=224, device=device, verbose=False)
+        threshold = float(cfg.get("staff_threshold", DEFAULT_CONFIG["staff_threshold"]))
+        for (_, tid), result in zip(todo, results):
+            index = next(i for i, name in result.names.items() if name == STAFF_LABEL)
+            self.staff_filter.add_score(tid, float(result.probs.data[index]), threshold, now)
 
     def start(self, kind, value=""):
         self.stop()
@@ -226,6 +274,7 @@ class Vision:
             self.last_kind = kind
             self.last_value = value
             self.registry = TableRegistry()
+            self.staff_filter = StaffFilter()
 
         if kind == "video":
             p = Path(value.strip() or "data/restaurant.mp4")
@@ -378,6 +427,9 @@ class Vision:
                 out = frame.copy()
                 table_data = []
                 people_count = 0
+                staff_count = 0
+                ignore_staff = bool(cfg.get("ignore_staff", True))
+                self.staff_filter.forget_old(now)
                 occupied = 0
                 dirty = 0
 
@@ -396,6 +448,20 @@ class Vision:
                     state_classes = cfg.get("state_classes", DEFAULT_CONFIG["state_classes"])
                     names = result.names or {}
                     detections = []
+                    people = []
+                    if ignore_staff:
+                        if self.person_model is None:
+                            self.person_model = self._load_side_model(cfg.get("person_model", "yolo11n.pt"))
+                        tracked = self._track_people(self.person_model, frame, conf, imgsz, device)
+                        self._score_staff(frame, tracked, cfg, device, now)
+                        for (px1, py1, px2, py2), pid in tracked:
+                            is_staff = self.staff_filter.is_staff(pid)
+                            not_client = is_staff or self.staff_filter.is_pending(pid)
+                            people.append(((px1 / w, py1 / h, px2 / w, py2 / h), not_client))
+                            if is_staff:
+                                staff_count += 1
+                                cv2.rectangle(out, (int(px1), int(py1)), (int(px2), int(py2)), (200, 170, 120), 2)
+                                self._draw_label(out, "Serveur", (px1, py1 - 6), (200, 170, 120), 0.48)
                     if result.boxes is not None:
                         for b, cls_id, score in zip(
                             result.boxes.xyxyn.cpu().tolist(),
@@ -403,6 +469,9 @@ class Vision:
                             result.boxes.conf.cpu().tolist(),
                         ):
                             state = self._classify_table_state(names.get(cls_id, str(cls_id)), state_classes)
+                            if state == "occupied" and only_staff_at(b, people):
+                                # Un serveur seul à la table : elle garde l'état qu'elle avait avant lui.
+                                state = self.registry.state_with_staff(b, now)
                             detections.append((tuple(b), state, score))
                     seen = self.registry.update(detections, now)
                     slots = self.registry.confirmed(now, lost_after)
@@ -451,37 +520,42 @@ class Vision:
                             self._update_session_state(tid, False, now, min_presence, exit_grace)
                     people_count = None
                 else:
-                    result = model.track(
-                        frame,
-                        persist=True,
-                        classes=[0],
-                        conf=conf,
-                        imgsz=imgsz,
-                        device=device,
-                        verbose=False,
-                    )[0]
+                    tracked = self._track_people(model, frame, conf, imgsz, device)
+                    if ignore_staff:
+                        self._score_staff(frame, tracked, cfg, device, now)
+                    zones = [
+                        (t["id"], np.array([[int(x * w), int(y * h)] for x, y in t["polygon"]], np.int32))
+                        for t in cfg.get("tables", [])
+                        if len(t.get("polygon", [])) >= 3
+                    ]
                     positions = []
-                    if result.boxes is not None and result.boxes.xyxy is not None:
-                        boxes = result.boxes.xyxy.cpu().numpy()
-                        ids = (
-                            result.boxes.id.int().cpu().tolist()
-                            if result.boxes.id is not None
-                            else [None] * len(boxes)
-                        )
-                        for b, tid in zip(boxes, ids):
-                            x1, y1, x2, y2 = map(int, b)
-                            cx = (x1 + x2) // 2
-                            cy = (y1 + y2) // 2
-                            ax, ay = (cx, y2 - 4) if anchor == "bottom" else (cx, cy)
+                    for b, tid in tracked:
+                        x1, y1, x2, y2 = map(int, b)
+                        cx = (x1 + x2) // 2
+                        cy = (y1 + y2) // 2
+                        ax, ay = (cx, y2 - 4) if anchor == "bottom" else (cx, cy)
+                        is_staff = False
+                        if ignore_staff and tid is not None:
+                            table = next(
+                                (z for z, poly in zones if cv2.pointPolygonTest(poly, (float(ax), float(ay)), False) >= 0),
+                                None,
+                            )
+                            self.staff_filter.at_table(tid, table, now)
+                            is_staff = self.staff_filter.is_staff(tid)
+                        color = (200, 170, 120) if is_staff else (55, 214, 163)
+                        if is_staff:
+                            staff_count += 1
+                            self.unique_ids.discard(int(tid))
+                        else:
                             positions.append((ax, ay))
                             if tid is not None:
                                 self.unique_ids.add(int(tid))
-                            cv2.rectangle(out, (x1, y1), (x2, y2), (55, 214, 163), 2)
-                            cv2.circle(out, (max(0, min(w - 1, ax)), max(0, min(h - 1, ay))), 4, (0, 230, 255), -1)
-                            lbl = f"ID {tid}" if tid is not None else "Personne"
-                            self._draw_label(out, lbl, (x1, y1 - 6), (55, 214, 163), 0.48)
-                            if 0 <= ax < w and 0 <= ay < h:
-                                cv2.circle(self.heat, (ax, ay), heat_radius, 1.0, -1)
+                        cv2.rectangle(out, (x1, y1), (x2, y2), color, 2)
+                        cv2.circle(out, (max(0, min(w - 1, ax)), max(0, min(h - 1, ay))), 4, (0, 230, 255), -1)
+                        lbl = "Serveur" if is_staff else (f"Client {tid}" if tid is not None else "Personne")
+                        self._draw_label(out, lbl, (x1, y1 - 6), color, 0.48)
+                        if not is_staff and 0 <= ax < w and 0 <= ay < h:
+                            cv2.circle(self.heat, (ax, ay), heat_radius, 1.0, -1)
 
                     people_count = len(positions)
                     for t in cfg.get("tables", []):
@@ -550,7 +624,7 @@ class Vision:
                 free_tables = max(0, total - occupied - dirty)
                 rate = round(100.0 * occupied / total, 1) if total else 0.0
 
-                people_txt = "" if people_count is None else f"Personnes: {people_count}  |  "
+                people_txt = "" if people_count is None else f"Clients: {people_count}  |  "
                 self._draw_label(
                     out,
                     f"{people_txt}Occupees: {occupied}/{total}  |  {self.fps:.1f} FPS",
@@ -575,6 +649,7 @@ class Vision:
                     self.frame = out
                     self.stats = {
                         "people": people_count,
+                        "staff": staff_count if ignore_staff else None,
                         "unique_people": len(self.unique_ids),
                         "occupied_tables": int(occupied),
                         "free_tables": int(free_tables),

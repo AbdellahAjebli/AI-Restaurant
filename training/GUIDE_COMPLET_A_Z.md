@@ -35,6 +35,16 @@ Le modèle livré a été obtenu en deux temps : un entraînement sur les photos
 
 Sur Google Colab, ouvre `training/AI_Restaurant_Training_Colab.ipynb`, choisis un GPU T4 et fais **Exécution > Tout exécuter** : aucun fichier à importer.
 
+### Modèle serveur / client
+`models/personnel.pt` évite de compter les serveurs comme des clients. Pour le refaire ou le mesurer :
+
+```powershell
+.venv\Scripts\python.exe training\train_staff.py
+.venv\Scripts\python.exe training\train_staff.py --evaluate-only
+```
+
+Résultats, sources et limites : section « Serveurs et clients » du `README.md`.
+
 ### Origine du dataset livré
 - **Photos** : COCO 2017 (photos Flickr sous licences Creative Commons, indiquées image par image dans `training/dataset/annotations.json`). Elles ne sont pas copiées dans le dépôt, `build_dataset.py` les télécharge.
 - **Vidéo** : 212 images d'une caméra fixe dans le coin café d'une école ([MEVA](https://mevadata.org), Kitware Inc. et IARPA, CC BY 4.0), livrées dans `training/dataset/meva_g421/`. Boîtes et états posés par Claude, jours séparés entre train, val et test.

@@ -10,6 +10,7 @@ Application web de **vision artificielle** pour surveiller l'occupation d'un res
 - **Statistiques & historique SQLite** : courbe d'occupation en direct, résumé par table, export **CSV** et nettoyage de l'historique.
 - **Import vidéo** depuis le dashboard (sans renommage manuel).
 - **Modèle entraîné sur l'état des tables (`models/best.pt`)** : mode `table_states` (`table_libre`, `table_occupee`, `table_sale` / à nettoyer) activable dans les paramètres IA.
+- **Les serveurs ne sont pas comptés comme des clients** : un second modèle (`models/personnel.pt`) reconnaît leur tenue, et une personne qui s'arrête à trois tables est aussi classée serveur. Réglable dans les paramètres (`ignore_staff`, `staff_threshold`).
 - **Identité stable des tables** : une table masquée un moment garde son numéro et sa visite en cours.
 
 ## Installation (Windows)
@@ -31,6 +32,7 @@ AI_Restaurant/
 ├── app/
 │   ├── main.py          # API FastAPI & streaming MJPEG
 │   ├── vision.py        # Pipeline YOLO11, tracking, zones, heatmap
+│   ├── staff.py         # Sépare les serveurs des clients
 │   ├── table_tracker.py # Identité stable des tables (mode table_states)
 │   └── database.py      # SQLite, sessions, statistiques & export CSV
 ├── static/
@@ -44,6 +46,8 @@ AI_Restaurant/
 │   ├── build_dataset.py                  # Télécharge et prépare le dataset livré
 │   ├── dataset/annotations.json          # Annotations d'état des tables (images COCO)
 │   ├── dataset/meva_g421/                # Images de vidéo annotées (MEVA, CC BY 4.0)
+│   ├── train_staff.py                    # Entraîne le modèle serveur / client
+│   ├── dataset/staff_annotations.json    # Serveurs et clients annotés (COCO, Open Images)
 │   ├── extract_frames.py                 # Extraction d'images sans doublons
 │   ├── split_dataset.py                  # Split train/val/test + stats classes
 │   ├── train_local.py                    # Entraînement GPU local
@@ -53,6 +57,7 @@ AI_Restaurant/
 │   └── GUIDE_COMPLET_A_Z.md              # Guide complet & plan du rapport
 ├── data/                # Vidéos de test & base SQLite (ignorés par Git)
 ├── models/best.pt       # Modèle YOLO11n entraîné sur l'état des tables
+├── models/personnel.pt  # Modèle serveur / client
 ├── config.json          # Paramètres IA & polygones des tables
 ├── requirements.txt
 └── run.bat
@@ -78,12 +83,25 @@ La vidéo de test montre d'autres jours, mais la même caméra que l'entraîneme
 
 Images de vidéo : [MEVA dataset](https://mevadata.org), Kitware Inc. et IARPA, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), extraites, réduites et annotées pour ce projet ([détails](training/dataset/meva_g421/README.md)).
 
+## Serveurs et clients
+Modèle YOLO11n de classification, seuil 0,5 choisi sur les photos de validation. Mesure sur 110 photos de test, jamais utilisées pour l'entraînement ni les réglages, une seule image par personne :
+
+| | Avant | Après |
+| --- | --- | --- |
+| Serveurs comptés comme clients | 124 sur 124 | 28 sur 124 (23 %) |
+| Clients pris pour des serveurs | 0 sur 145 | 14 sur 145 (10 %) |
+
+« Avant », l'application ne faisait aucune différence entre les deux. Sur une vidéo, elle juge chaque personne plusieurs fois et tient compte de son parcours, mais ce gain n'a pas été mesuré. Un serveur sans uniforme ni tablier reste difficile à reconnaître, et une personne coupée par le bord de l'image peut être mal classée. Si trop de serveurs sont comptés, baisse le seuil ; si des clients disparaissent, monte-le.
+
+Sources : 447 photos, 1 019 personnes annotées par Claude. [COCO 2017](https://cocodataset.org) (licence de chaque photo dans `training/dataset/staff_annotations.json`, dont beaucoup sans usage commercial) et [Open Images V7](https://storage.googleapis.com/openimages/web/index.html) (photos indiquées CC BY 2.0). Les photos ne sont pas copiées dans le dépôt.
+
 ## Refaire ou améliorer l'entraînement
 ```bash
 python training/build_dataset.py
 python training/train_local.py
 python training/evaluate_model.py --model models/best.pt --data datasets/table_states/data_photos.yaml --split test --imgsz 640
 python training/evaluate_model.py --model models/best.pt --data datasets/table_states/data_video.yaml --split test --imgsz 640
+python training/train_staff.py   # modèle serveur / client
 ```
 Ou ouvre `training/AI_Restaurant_Training_Colab.ipynb` dans Google Colab. Les règles d'annotation et l'entraînement sur tes propres vidéos sont dans **[training/GUIDE_COMPLET_A_Z.md](training/GUIDE_COMPLET_A_Z.md)**.
 

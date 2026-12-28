@@ -8,6 +8,8 @@
   "anchor": "bottom",
   "min_presence_seconds": 2.5,
   "exit_grace_seconds": 2.5,
+  "ignore_staff": true,
+  "staff_threshold": 0.5,
   "heatmap_alpha": 0.65,
   "heatmap_blur": 51,
   "state_classes": {
