@@ -34,8 +34,10 @@ AI_Restaurant/
 │   ├── table_tracker.py # Identité stable des tables (mode table_states)
 │   └── database.py      # SQLite, sessions, statistiques & export CSV
 ├── static/
-│   ├── index.html       # Dashboard web + éditeur de zones
+│   ├── index.html       # Tableau de bord + éditeur de zones
 │   ├── style.css
+│   ├── plan.js          # Plan de salle illustré (tables placées selon la caméra)
+│   ├── fonts/           # Polices embarquées (fonctionne hors ligne)
 │   └── dashboard.js
 ├── tests/               # Tests unitaires
 ├── training/

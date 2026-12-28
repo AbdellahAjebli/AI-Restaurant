@@ -3,136 +3,136 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>AI Restaurant — Monitoring & Vision</title>
+  <meta name="theme-color" content="#470b1b">
+  <title>AI Restaurant</title>
+  <link rel="preload" href="/static/fonts/caprasimo.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
-  <header>
-    <div>
-      <h1>AI <span>RESTAURANT</span></h1>
-      <p>Smart Restaurant Monitoring, Tracking &amp; Analytics</p>
-    </div>
-    <div class="header-badges">
-      <span id="modeBadge" class="badge">Personnes + Zones</span>
-      <b id="status" class="status-pill">● Déconnecté</b>
-    </div>
+  <header class="band top">
+    <a class="brand" href="#salle">AI Restaurant</a>
+    <nav aria-label="Sections">
+      <a href="#salle">La salle</a>
+      <a href="#bilan">Bilan</a>
+      <a href="#zones">Zones</a>
+      <a href="#reglages">Réglages</a>
+    </nav>
+    <p class="status" id="status" data-on="false">Hors service</p>
   </header>
 
   <main>
-    <section class="card">
-      <h2>Source vidéo</h2>
-      <div class="controls">
-        <label>Type
-          <select id="source">
-            <option value="video">Vidéo MP4</option>
-            <option value="webcam">Webcam PC</option>
-            <option value="phone">Téléphone IP</option>
-          </select>
-        </label>
-        <label id="videoSelectLabel">Vidéo dans data/
-          <select id="videoSelect"></select>
-        </label>
-        <label id="valueLabel" hidden>Paramètre
-          <input id="value" value="data/restaurant.mp4">
-        </label>
-        <button id="startBtn" onclick="start()">Démarrer</button>
-        <button class="secondary" onclick="stop()">Arrêter</button>
-      </div>
-      <div class="upload-row">
-        <label class="upload-btn">
-          + Importer une vidéo
-          <input type="file" id="uploadInput" accept=".mp4,.avi,.mov,.mkv,.webm" hidden>
-        </label>
-        <span id="uploadStatus" class="hint">Formats acceptés : MP4, AVI, MOV, MKV, WEBM.</span>
-      </div>
-      <p id="message" class="status-msg"></p>
-    </section>
-
-    <section class="metrics">
-      <div class="card kpi">
-        <small>Clients détectés</small>
-        <strong id="people">0</strong>
-        <span class="sub-kpi" id="uniquePeople">IDs uniques : 0</span>
-      </div>
-      <div class="card kpi">
-        <small>Tables occupées</small>
-        <strong id="busy" class="txt-busy">0</strong>
-        <span class="sub-kpi" id="totalTables">Sur 0 table(s)</span>
-      </div>
-      <div class="card kpi">
-        <small>Tables libres</small>
-        <strong id="free">0</strong>
-        <span class="sub-kpi" id="dirtyInfo">À nettoyer : 0</span>
-      </div>
-      <div class="card kpi">
-        <small>Taux d'occupation</small>
-        <strong id="rate">0%</strong>
-        <span class="sub-kpi">En temps réel</span>
-      </div>
-      <div class="card kpi">
-        <small>Vitesse (FPS)</small>
-        <strong id="fps">0.0</strong>
-        <span class="sub-kpi" id="deviceInfo">Matériel : cpu</span>
-      </div>
-    </section>
-
-    <section class="columns">
-      <div class="card">
-        <h2>Détection en direct</h2>
-        <div class="video-frame">
-          <img id="videoFeed" class="feed" src="/video_feed" alt="Flux vidéo de l'analyse">
-          <p id="videoMessage" class="video-message" role="status" aria-live="polite">Démarre l'analyse pour afficher la vidéo.</p>
-        </div>
-        <p class="hint">Vert : libre / personne · Orange : confirmation ou à nettoyer · Rouge : table occupée.</p>
-      </div>
-
-      <div class="card">
-        <h2>État des tables</h2>
-        <div id="tables" class="tables-list"><p class="hint">Aucune donnée.</p></div>
-        <h2 class="sub">Heatmap lissée (superposée)</h2>
-        <div class="video-frame mini-frame">
-          <img id="heatFeed" class="feed" src="/heatmap" alt="Heatmap des déplacements">
-          <p id="heatMessage" class="video-message">Heatmap disponible pendant l'analyse.</p>
-        </div>
-      </div>
-    </section>
-
-    <section class="card">
-      <div class="section-head">
+    <section class="band room" id="salle">
+      <div class="room-head">
         <div>
-          <h2>Éditeur interactif des zones de tables</h2>
-          <p class="hint">Clique sur l'image pour tracer les coins d'une table (3 points minimum), puis clique sur « Terminer la table » et « Enregistrer ».</p>
+          <h1 id="headline">La salle est prête</h1>
+          <p id="subline">Choisis une source, puis lance l'analyse.</p>
         </div>
-        <div class="btn-group">
-          <button class="secondary" onclick="loadEditorFrame()">Charger l'image</button>
-          <button class="secondary" onclick="undoEditorPoint()">Annuler point</button>
-          <button class="secondary" onclick="clearDraft()">Effacer tracé</button>
-        </div>
+        <form class="source" id="sourceForm">
+          <label>Source
+            <select id="source">
+              <option value="video">Vidéo</option>
+              <option value="webcam">Webcam</option>
+              <option value="phone">Téléphone IP</option>
+            </select>
+          </label>
+          <label id="videoSelectLabel" class="grow">Fichier
+            <select id="videoSelect"></select>
+          </label>
+          <label id="valueLabel" class="grow" hidden><span id="valueName">Paramètre</span>
+            <input id="value">
+          </label>
+          <button id="startBtn" type="submit">Lancer l'analyse</button>
+          <button id="stopBtn" type="button" class="ghost" hidden>Arrêter</button>
+          <label class="ghost btn" for="uploadInput">Importer une vidéo</label>
+          <input type="file" id="uploadInput" accept=".mp4,.avi,.mov,.mkv,.webm" class="sr">
+          <p id="message" class="note" role="status"></p>
+        </form>
       </div>
 
-      <div class="editor-grid">
-        <div class="canvas-wrap">
-          <canvas id="zoneCanvas" width="960" height="540"></canvas>
-          <p id="editorEmpty" class="editor-empty">Clique sur « Charger l'image » pour dessiner tes tables.</p>
+      <div class="stage">
+        <figure class="plan" id="planBox">
+          <svg id="plan" role="img" aria-label="Plan de la salle vu du dessus"></svg>
+          <button id="fullBtn" type="button" class="full">Plein écran</button>
+        </figure>
+        <figure class="cam">
+          <div class="tabs" role="group" aria-label="Vue de la caméra">
+            <button type="button" data-view="video" aria-pressed="true">Caméra</button>
+            <button type="button" data-view="heat" aria-pressed="false">Zones de passage</button>
+          </div>
+          <div class="screen">
+            <img id="feed" alt="Flux vidéo analysé" hidden>
+            <p id="videoMessage" role="status" aria-live="polite">L'image de la caméra s'affichera ici.</p>
+          </div>
+          <dl class="figures">
+            <div><dt>Occupation</dt><dd id="rate">0 %</dd></div>
+            <div><dt>Clients en salle</dt><dd id="people">0</dd></div>
+            <div><dt>Visites du jour</dt><dd id="visits">0</dd></div>
+            <div><dt>Durée moyenne</dt><dd id="avg">0 s</dd></div>
+          </dl>
+          <p class="note" id="tech"></p>
+        </figure>
+      </div>
+
+      <h2 class="sr">Tables</h2>
+      <ul class="tickets" id="tickets"></ul>
+    </section>
+
+    <section class="band pink" id="bilan">
+      <h2>Bilan du service</h2>
+      <div class="two">
+        <div>
+          <h3>Taux d'occupation, dernières minutes</h3>
+          <div class="chart"><svg id="occupancyChart" role="img" aria-label="Évolution du taux d'occupation"></svg><p id="tip" class="tip" hidden></p></div>
+          <p id="chartEmpty" class="hint">La courbe se dessine pendant l'analyse.</p>
         </div>
-        <div class="editor-side">
-          <label>Nom de la nouvelle table
-            <input id="newTableName" placeholder="Ex: Table 5">
+        <div>
+          <h3>Temps d'occupation par table</h3>
+          <div id="tableSummary"></div>
+          <p class="hint">Temps total aujourd'hui : <b id="total">0 s</b></p>
+        </div>
+      </div>
+      <div class="row">
+        <h3>Dernières visites</h3>
+        <a class="btn line" href="/api/history/export">Exporter en CSV</a>
+        <button type="button" class="line" id="clearBtn">Vider l'historique</button>
+      </div>
+      <div class="scroll" tabindex="0" role="region" aria-label="Historique des visites">
+        <table>
+          <thead><tr><th>Table</th><th>Arrivée</th><th>Départ</th><th>Durée</th></tr></thead>
+          <tbody id="history"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="band white" id="zones">
+      <h2>Dessiner les tables</h2>
+      <p class="lead">Clique sur l'image pour poser les coins d'une table (3 au minimum), termine la table, puis enregistre.</p>
+      <div class="editor">
+        <div class="canvas">
+          <canvas id="zoneCanvas" width="960" height="540"></canvas>
+          <p id="editorEmpty">Importe une vidéo ou lance l'analyse, puis charge l'image.</p>
+        </div>
+        <div class="side">
+          <div class="row">
+            <button type="button" class="line" id="loadFrameBtn">Charger l'image</button>
+            <button type="button" class="line" id="undoBtn">Annuler le point</button>
+            <button type="button" class="line" id="clearDraftBtn">Effacer le tracé</button>
+          </div>
+          <label>Nom de la table
+            <input id="newTableName" placeholder="Ex. Terrasse 5">
           </label>
-          <button onclick="finishDraftTable()">Terminer la table (<span id="draftCount">0</span> pts)</button>
-          <hr class="sep">
+          <button type="button" id="finishBtn"><span>Terminer la table (<span id="draftCount">0</span> points)</span></button>
           <h3>Tables configurées</h3>
-          <div id="editorTableList" class="editor-list"></div>
-          <button onclick="saveTables()">Enregistrer les zones</button>
-          <p id="editorMsg" class="hint"></p>
+          <ul id="editorTableList"></ul>
+          <button type="button" id="saveTablesBtn">Enregistrer les zones</button>
+          <p id="editorMsg" class="hint" role="status"></p>
         </div>
       </div>
     </section>
 
-    <section class="card">
-      <details>
-        <summary class="settings-summary">Paramètres IA &amp; modèle personnalisé (best.pt)</summary>
-        <div class="settings-grid">
+    <section class="band pink" id="reglages">
+      <h2>Réglages de l'IA</h2>
+<div class="settings-grid">
           <label>Mode de détection
             <select id="cfgMode">
               <option value="persons_zones">Personnes + Zones polygonales (yolo11n.pt)</option>
@@ -189,54 +189,13 @@
           </label>
         </div>
         <div class="settings-actions">
-          <button onclick="saveSettings()">Appliquer les paramètres</button>
+          <button type="button" id="saveSettingsBtn">Appliquer les paramètres</button>
           <span id="settingsMsg" class="hint"></span>
         </div>
-      </details>
-    </section>
-
-    <section class="columns">
-      <div class="card">
-        <h2>Évolution du taux d'occupation (%)</h2>
-        <div class="chart-box">
-          <svg id="occupancyChart" viewBox="0 0 600 180" preserveAspectRatio="none"></svg>
-          <p id="chartEmpty" class="hint">Les points apparaîtront pendant l'analyse.</p>
-        </div>
-      </div>
-
-      <div class="card">
-        <h2>Statistiques du jour &amp; par table</h2>
-        <div class="metrics mini">
-          <div><small>Visites terminées</small><strong id="visits">0</strong></div>
-          <div><small>Durée moyenne</small><strong id="avg">0 min</strong></div>
-          <div><small>Temps total</small><strong id="total">0 min</strong></div>
-        </div>
-        <div id="tableSummary" class="summary-bars"></div>
-      </div>
-    </section>
-
-    <section class="card">
-      <div class="section-head">
-        <h2>Historique des occupations</h2>
-        <div class="btn-group">
-          <a class="button-link secondary" href="/api/history/export">Exporter CSV</a>
-          <button class="danger" onclick="clearHistory()">Vider l'historique</button>
-        </div>
-      </div>
-      <div class="scroll">
-        <table>
-          <thead>
-            <tr><th>Table</th><th>Début</th><th>Fin</th><th>Durée (s)</th></tr>
-          </thead>
-          <tbody id="history">
-            <tr><td colspan="4">Aucune donnée.</td></tr>
-          </tbody>
-        </table>
-      </div>
     </section>
   </main>
 
-  <footer>AI Restaurant · Computer Vision Project</footer>
+  <script src="/static/plan.js"></script>
   <script src="/static/dashboard.js"></script>
 </body>
 </html>

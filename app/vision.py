@@ -439,6 +439,7 @@ class Vision:
                                 "occupied": bool(is_busy),
                                 "pending": bool(pending),
                                 "people": None,
+                                "box": [round(float(v), 4) for v in slot.box],
                                 "duration_seconds": int(dur),
                             }
                         )
@@ -529,6 +530,12 @@ class Vision:
                                 "occupied": bool(is_busy),
                                 "pending": bool(pending),
                                 "people": int(count),
+                                "box": [
+                                    min(x for x, _ in raw_poly),
+                                    min(y for _, y in raw_poly),
+                                    max(x for x, _ in raw_poly),
+                                    max(y for _, y in raw_poly),
+                                ],
                                 "duration_seconds": int(dur),
                             }
                         )
