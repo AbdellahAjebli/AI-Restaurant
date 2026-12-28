@@ -3,6 +3,7 @@ from pathlib import Path
 import re
 import time
 from typing import List
+from urllib.parse import unquote
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, Response, StreamingResponse
@@ -10,11 +11,11 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from app import database
-from app.vision import ROOT, vision
+from app.vision import IMAGE_EXTS, ROOT, vision
 
 DATA_DIR = ROOT / "data"
 MODELS_DIR = ROOT / "models"
-ALLOWED_VIDEO_EXTS = {".mp4", ".avi", ".mov", ".mkv", ".webm"}
+ALLOWED_VIDEO_EXTS = {".mp4", ".avi", ".mov", ".mkv", ".webm"} | IMAGE_EXTS
 MAX_UPLOAD_BYTES = 500 * 1024 * 1024
 
 
@@ -40,6 +41,7 @@ class TableZone(BaseModel):
     id: str = ""
     name: str = ""
     polygon: List[List[float]]
+    seats: int | None = None
 
 
 class TablesPayload(BaseModel):
@@ -67,7 +69,7 @@ def _sanitize_filename(name: str) -> str:
     base = Path(name or "video.mp4").name
     ext = Path(base).suffix.lower()
     if ext not in ALLOWED_VIDEO_EXTS:
-        raise HTTPException(400, f"Format non supporté ({ext}). Utilise mp4, avi, mov, mkv ou webm.")
+        raise HTTPException(400, f"Format non supporté ({ext}). Utilise une vidéo mp4, avi, mov, mkv ou webm, ou une photo jpg ou png.")
     stem = re.sub(r"[^a-zA-Z0-9._-]+", "_", Path(base).stem).strip("._-") or "video"
     return f"{stem}{ext}"
 
@@ -119,7 +121,7 @@ def list_models():
 
 @app.post("/api/upload")
 async def upload_video(request: Request):
-    raw_name = request.headers.get("X-Filename", "upload.mp4")
+    raw_name = unquote(request.headers.get("X-Filename", "upload.mp4"))
     safe_name = _sanitize_filename(raw_name)
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     dest = DATA_DIR / safe_name
@@ -153,6 +155,15 @@ def save_tables(payload: TablesPayload):
     try:
         saved = vision.update_tables([t.model_dump() for t in payload.tables])
         return {"ok": True, "tables": saved}
+    except Exception as e:
+        raise HTTPException(400, str(e))
+
+
+@app.post("/api/tables/detect")
+def detect_tables():
+    try:
+        vision.find_tables_again()
+        return {"ok": True}
     except Exception as e:
         raise HTTPException(400, str(e))
 

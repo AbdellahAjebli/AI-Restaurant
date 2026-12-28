@@ -1,5 +1,6 @@
 from collections import deque
 import json
+from concurrent.futures import ThreadPoolExecutor
 import threading
 import time
 from pathlib import Path
@@ -10,6 +11,8 @@ import torch
 from ultralytics import YOLO
 
 from app import database
+from app.autotables import TableFinder
+from app.seating import GuestCounter, table_of
 from app.staff import STAFF_LABEL, StaffFilter, only_staff_at, person_crop
 from app.table_tracker import TableRegistry
 
@@ -18,7 +21,8 @@ CONFIG_PATH = ROOT / "config.json"
 
 DEFAULT_CONFIG = {
     "model": "yolo11n.pt",
-    "model_mode": "persons_zones",
+    "model_mode": "auto",
+    "auto_ready": True,
     "device": "auto",
     "confidence": 0.35,
     "imgsz": 640,
@@ -40,6 +44,41 @@ DEFAULT_CONFIG = {
     },
     "tables": [],
 }
+
+
+# Réglages du mode automatique : les mêmes pour toutes les salles.
+AUTO_PEOPLE_MODELS = ("yolo26s.pt", "yolo11s.pt")
+AUTO_PEOPLE_SIZE = 960
+AUTO_PEOPLE_CONF = 0.3
+AUTO_LOOKS = 5
+AUTO_EXIT_GRACE = 6.0
+IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
+
+
+class StillImage:
+    """Une photo lue comme une caméra immobile."""
+
+    def __init__(self, path):
+        self.image = cv2.imdecode(np.fromfile(str(path), np.uint8), cv2.IMREAD_COLOR)
+
+    def isOpened(self):
+        return self.image is not None
+
+    def read(self):
+        time.sleep(0.2)
+        return True, self.image.copy()
+
+    def grab(self):
+        return True
+
+    def get(self, _prop):
+        return 0.0
+
+    def set(self, _prop, _value):
+        return True
+
+    def release(self):
+        pass
 
 
 def _safe_blur_kernel(val):
@@ -100,12 +139,22 @@ class Vision:
         self.staff_filter = StaffFilter()
         self.staff_model = None
         self.person_model = None
+        self.finder = TableFinder()
+        self.auto_people = None
+        self.auto_tables = []
+        self.guests = GuestCounter()
+        self.search_wanted = False
+        self.search_step = None
+        self.last_analysis = 0.0
 
     def _load_config(self):
         cfg = json.loads(json.dumps(DEFAULT_CONFIG))
         if CONFIG_PATH.exists():
             loaded = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
             cfg.update(loaded)
+            if "auto_ready" not in loaded:
+                # Fichier d'une version précédente : le mode automatique devient le mode normal.
+                cfg["model_mode"] = "auto"
             if "state_classes" in loaded and isinstance(loaded["state_classes"], dict):
                 merged = json.loads(json.dumps(DEFAULT_CONFIG["state_classes"]))
                 merged.update(loaded["state_classes"])
@@ -122,7 +171,16 @@ class Vision:
 
     def get_config(self):
         with self.lock:
-            return json.loads(json.dumps(self.cfg))
+            cfg = json.loads(json.dumps(self.cfg))
+            if cfg["model_mode"] == "auto":
+                cfg["tables"] = json.loads(json.dumps(self.auto_tables))
+            return cfg
+
+    def find_tables_again(self):
+        """Relance la recherche automatique des tables sur la source en cours."""
+        if not self.running:
+            raise RuntimeError("Lance d'abord une vidéo, une photo ou une caméra.")
+        self.search_wanted = True
 
     def update_tables(self, tables):
         cleaned = []
@@ -137,7 +195,8 @@ class Vision:
                 norm_poly.append([round(x, 4), round(y, 4)])
             tid = str(t.get("id") or f"T{idx}").strip() or f"T{idx}"
             name = str(t.get("name") or f"Table {idx}").strip() or f"Table {idx}"
-            cleaned.append({"id": tid, "name": name, "polygon": norm_poly})
+            seats = max(1, min(30, int(t.get("seats") or 4)))
+            cleaned.append({"id": tid, "name": name, "polygon": norm_poly, "seats": seats})
         with self.lock:
             valid_ids = {t["id"] for t in cleaned}
             for tid in list(self.sessions.keys()):
@@ -147,8 +206,12 @@ class Vision:
                     self.states.pop(tid, None)
                     self.last_seen.pop(tid, None)
                     self.pending_since.pop(tid, None)
-            self.cfg["tables"] = cleaned
-            self._save_config()
+            if self.cfg["model_mode"] == "auto":
+                # Correction valable pour la salle affichée, jamais pour la vidéo suivante.
+                self.auto_tables = cleaned
+            else:
+                self.cfg["tables"] = cleaned
+                self._save_config()
             return json.loads(json.dumps(cleaned))
 
     def update_settings(self, updates):
@@ -157,7 +220,7 @@ class Vision:
                 self.cfg["model"] = str(updates["model"]).strip()
             if "model_mode" in updates:
                 mode = str(updates["model_mode"]).strip()
-                if mode not in ("persons_zones", "table_states"):
+                if mode not in ("auto", "persons_zones", "table_states"):
                     raise ValueError("Mode de modèle invalide.")
                 self.cfg["model_mode"] = mode
             if "device" in updates:
@@ -204,7 +267,7 @@ class Vision:
             self.states.clear()
 
     def _reset_tracker(self):
-        for model in (self.model, self.person_model):
+        for model in (self.model, self.person_model, self.auto_people):
             try:
                 predictor = getattr(model, "predictor", None)
                 if predictor is not None and hasattr(predictor, "trackers"):
@@ -275,6 +338,11 @@ class Vision:
             self.last_value = value
             self.registry = TableRegistry()
             self.staff_filter = StaffFilter()
+            self.auto_tables = []
+            self.guests = GuestCounter()
+            self.search_wanted = True
+            self.stats = {**self.stats, "tables": [], "total_tables": 0, "occupied_tables": 0, "free_tables": 0}
+        self._reset_tracker()
 
         if kind == "video":
             p = Path(value.strip() or "data/restaurant.mp4")
@@ -284,9 +352,10 @@ class Vision:
             if not p.is_file():
                 self.error = f"Fichier vidéo introuvable : {p}"
                 raise RuntimeError(self.error)
-            cap = cv2.VideoCapture(str(p))
-            self.source = f"Vidéo : {p.name}"
-            self.video_mode = True
+            still = p.suffix.lower() in IMAGE_EXTS
+            cap = StillImage(p) if still else cv2.VideoCapture(str(p))
+            self.source = f"{'Photo' if still else 'Vidéo'} : {p.name}"
+            self.video_mode = not still
         elif kind == "webcam":
             cap = cv2.VideoCapture(int(value or 0))
             self.source = f"Webcam ({value or 0})"
@@ -314,7 +383,7 @@ class Vision:
     def stop(self):
         self.running = False
         if self.thread and self.thread.is_alive():
-            self.thread.join(timeout=3)
+            self.thread.join(timeout=60)  # la recherche des tables finit son image en cours
         if self.cap:
             self.cap.release()
             self.cap = None
@@ -373,6 +442,9 @@ class Vision:
         return False, pending, 0
 
     def loop(self):
+        worker = ThreadPoolExecutor(1)
+        watching = None
+        watched = ([], 0, 0)
         try:
             prev_ts = time.perf_counter()
             clock_start, frames_read = prev_ts, 0
@@ -392,9 +464,13 @@ class Vision:
                 ok, frame = self.cap.read()
                 if not ok or frame is None:
                     if self.video_mode and self.get_config().get("loop_video", True):
+                        if watching is not None:
+                            watching.result()
+                            watching = None
                         self._close_all_sessions()
                         self._reset_tracker()
                         self.registry.clear_votes()
+                        self.guests = GuestCounter()
                         self.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
                         clock_start, frames_read = time.perf_counter(), 1
                         ok, frame = self.cap.read()
@@ -413,8 +489,20 @@ class Vision:
                 min_presence = float(cfg.get("min_presence_seconds", 2.5))
                 exit_grace = float(cfg.get("exit_grace_seconds", 2.5))
 
-                first_load = self.model is None or self.loaded_model_name != model_name
-                model = self._ensure_model(model_name)
+                if model_mode == "auto":
+                    if self.search_wanted:
+                        if watching is not None:
+                            watching.result()
+                            watching = None
+                        watched = ([], 0, 0)
+                        self._search_tables(frame, device)
+                        clock_start, frames_read = time.perf_counter(), 1
+                        continue
+                    first_load = self.auto_people is None
+                    model = self._load_auto_people()
+                else:
+                    first_load = self.model is None or self.loaded_model_name != model_name
+                    model = self._ensure_model(model_name)
                 if first_load:
                     clock_start, frames_read = time.perf_counter(), 1
 
@@ -433,7 +521,16 @@ class Vision:
                 occupied = 0
                 dirty = 0
 
-                if model_mode == "table_states":
+                if model_mode == "auto":
+                    # L'analyse tourne à côté : l'image reste fluide même sur un ordinateur lent.
+                    if watching is not None and watching.done():
+                        watched, watching = watching.result(), None
+                        self._count_analysis()
+                    if watching is None:
+                        watching = worker.submit(self._watch_tables, model, frame, cfg, device, now)
+                    table_data, people_count, staff_count = watched
+                    occupied = sum(t["occupied"] for t in table_data)
+                elif model_mode == "table_states":
                     result = model.predict(
                         frame,
                         conf=conf,
@@ -618,20 +715,26 @@ class Vision:
                 dt = max(1e-4, now_perf - prev_ts)
                 prev_ts = now_perf
                 inst_fps = 1.0 / dt
-                self.fps = inst_fps if self.fps == 0 else (self.fps * 0.8 + inst_fps * 0.2)
+                if model_mode != "auto":
+                    self.fps = inst_fps if self.fps == 0 else (self.fps * 0.8 + inst_fps * 0.2)
 
                 total = len(table_data)
                 free_tables = max(0, total - occupied - dirty)
                 rate = round(100.0 * occupied / total, 1) if total else 0.0
 
+                seats = sum(t.get("seats") or 0 for t in table_data)
+                seated = sum(t["people"] or 0 for t in table_data) if model_mode == "auto" else None
+
                 people_txt = "" if people_count is None else f"Clients: {people_count}  |  "
-                self._draw_label(
-                    out,
-                    f"{people_txt}Occupees: {occupied}/{total}  |  {self.fps:.1f} FPS",
-                    (12, 28),
-                    (0, 235, 255),
-                    0.62,
-                )
+                if model_mode != "auto":
+                    # En mode automatique, la page dessine elle-même les tables par-dessus l'image.
+                    self._draw_label(
+                        out,
+                        f"{people_txt}Occupees: {occupied}/{total}  |  {self.fps:.1f} FPS",
+                        (12, 28),
+                        (0, 235, 255),
+                        0.62,
+                    )
 
                 if now - self.last_timeline_ts >= 2.0:
                     self.timeline.append(
@@ -649,6 +752,8 @@ class Vision:
                     self.frame = out
                     self.stats = {
                         "people": people_count,
+                        "seated": seated,
+                        "seats": int(seats),
                         "staff": staff_count if ignore_staff else None,
                         "unique_people": len(self.unique_ids),
                         "occupied_tables": int(occupied),
@@ -667,7 +772,133 @@ class Vision:
             self.error = f"Erreur pendant le traitement vidéo : {e}"
             self.running = False
         finally:
+            worker.shutdown(wait=True)
             self._close_all_sessions()
+
+    def _count_analysis(self):
+        """Nombre d'analyses par seconde, distinct du nombre d'images affichées."""
+        now = time.perf_counter()
+        rate = 1.0 / max(1e-3, now - self.last_analysis)
+        self.last_analysis = now
+        self.fps = rate if self.fps == 0 else self.fps * 0.8 + min(rate, 60) * 0.2
+
+    def _load_auto_people(self):
+        if self.auto_people is None:
+            for name in AUTO_PEOPLE_MODELS:
+                try:
+                    self.auto_people = self._load_side_model(name)
+                    break
+                except Exception:
+                    if name == AUTO_PEOPLE_MODELS[-1]:
+                        raise
+        return self.auto_people
+
+    def _sample_frames(self, first):
+        """Images réparties dans la vidéo : un client qui cache une table finit par bouger."""
+        if isinstance(self.cap, StillImage):
+            return [first]
+        if self.video_mode:
+            path = Path(self.last_value.strip() or "data/restaurant.mp4")
+            other = cv2.VideoCapture(str(path if path.is_absolute() else ROOT / path))
+            count = int(other.get(cv2.CAP_PROP_FRAME_COUNT))
+            frames = []
+            for i in range(AUTO_LOOKS):
+                other.set(cv2.CAP_PROP_POS_FRAMES, int(count * (i + 0.5) / AUTO_LOOKS))
+                ok, frame = other.read()
+                if ok and frame is not None and frame.shape == first.shape:
+                    frames.append(frame)
+            other.release()
+            return frames or [first]
+        frames, last = [first], time.time()
+        while self.running and len(frames) < AUTO_LOOKS:
+            ok, frame = self.cap.read()
+            if not ok:
+                break
+            if time.time() - last >= 1.0:
+                frames.append(frame)
+                last = time.time()
+        return frames
+
+    def _search_tables(self, frame, device):
+        """Cherche les tables de la salle affichée, en repartant de zéro."""
+        self.search_wanted = False
+        with self.lock:
+            self.search_step = [0, AUTO_LOOKS]
+            self.raw_frame = self.frame = frame.copy()
+        try:
+            frames = self._sample_frames(frame)
+
+            def progress(done):
+                self.search_step = [done, len(frames)]
+                return self.running
+
+            progress(0)
+            found = self.finder.find(frames, device, progress)
+            self._close_all_sessions()
+            with self.lock:
+                self.guests = GuestCounter()
+                self.auto_tables = [
+                    {"id": f"T{i}", "name": f"Table {i:02d}", "polygon": t["polygon"], "seats": t["seats"]}
+                    for i, t in enumerate(found, 1)
+                ]
+        finally:
+            self.search_step = None
+
+    def _watch_tables(self, model, frame, cfg, device, now):
+        """Associe chaque client à une table. Renvoie (tables, clients visibles, serveurs visibles)."""
+        h, w = frame.shape[:2]
+        ignore_staff = bool(cfg.get("ignore_staff", True))
+        min_presence = float(cfg.get("min_presence_seconds", 2.5))
+        exit_grace = max(AUTO_EXIT_GRACE, float(cfg.get("exit_grace_seconds", 2.5)))
+        with self.lock:
+            tables = list(self.auto_tables)
+        polygons = [np.float32(t["polygon"]) * np.float32([w, h]) for t in tables]
+        polygons = [cv2.convexHull(p).reshape(-1, 2) for p in polygons]
+
+        tracked = self._track_people(model, frame, AUTO_PEOPLE_CONF, AUTO_PEOPLE_SIZE, device)
+        if ignore_staff:
+            self._score_staff(frame, tracked, cfg, device, now)
+        counts = [0] * len(tables)
+        clients = staff = 0
+        radius = max(8, min(w, h) // 48)
+        for box, tid in tracked:
+            seat = table_of(box, polygons)
+            if ignore_staff and tid is not None:
+                self.staff_filter.at_table(tid, tables[seat]["id"] if seat is not None else None, now)
+                self.staff_filter.sit(tid, tables[seat]["id"] if seat is not None else None, now)
+                if self.staff_filter.is_staff(tid) and not self.staff_filter.is_settled(tid):
+                    staff += 1
+                    self.unique_ids.discard(int(tid))
+                    continue
+            clients += 1
+            if tid is not None:
+                self.unique_ids.add(int(tid))
+            if seat is not None:
+                counts[seat] += 1
+            cv2.circle(self.heat, (int((box[0] + box[2]) / 2), int(min(h - 1, box[3] - 4))), radius, 1.0, -1)
+
+        rows = []
+        for table, count in zip(tables, counts):
+            guests = self.guests.update(table["id"], count, now)
+            busy, pending, seconds = self._update_session_state(
+                table["id"], guests > 0, now, min_presence, exit_grace
+            )
+            xs, ys = zip(*table["polygon"])
+            rows.append(
+                {
+                    "id": table["id"],
+                    "name": table["name"],
+                    "state": "occupied" if busy else "free",
+                    "occupied": bool(busy),
+                    "pending": bool(pending),
+                    "people": max(1, guests) if busy else 0,
+                    "seats": max(table["seats"], guests if busy else 0),
+                    "polygon": table["polygon"],
+                    "box": [min(xs), min(ys), max(xs), max(ys)],
+                    "duration_seconds": int(seconds),
+                }
+            )
+        return rows, clients, staff
 
     def _render_heatmap(self):
         if self.heat is None or self.raw_frame is None:
@@ -696,6 +927,8 @@ class Vision:
             img = self._render_heatmap() if heat else self.frame
             if img is None:
                 return None
+            if img.shape[1] > 1600:
+                img = cv2.resize(img, None, fx=1600 / img.shape[1], fy=1600 / img.shape[1], interpolation=cv2.INTER_AREA)
             ok, b = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
             if not ok:
                 self.error = "Impossible d'encoder l'image en JPEG."
@@ -715,7 +948,7 @@ class Vision:
         p = p.resolve()
         if not p.is_file():
             return None
-        cap = cv2.VideoCapture(str(p))
+        cap = StillImage(p) if p.suffix.lower() in IMAGE_EXTS else cv2.VideoCapture(str(p))
         if not cap.isOpened():
             cap.release()
             return None
@@ -733,6 +966,7 @@ class Vision:
                 "running": self.running,
                 "error": self.error,
                 "source": self.source,
+                "search": self.search_step,
                 "frame_ready": self.frame is not None,
             }
 

@@ -39,3 +39,9 @@ Desktop.ini
 # Modèle final livré avec le projet (5 Mo)
 !models/best.pt
 !models/personnel.pt
+data/*.jpg
+data/*.jpeg
+data/*.png
+data/*.webp
+data/*.bmp
+!models/leurres.pt

@@ -5,7 +5,7 @@ if not exist .venv (
     if errorlevel 1 python -m venv .venv
 )
 call .venv\Scripts\activate
-python -c "import ultralytics, cv2, fastapi, uvicorn, numpy" >nul 2>&1
+python -c "import ultralytics, cv2, fastapi, uvicorn, numpy; assert tuple(map(int, ultralytics.__version__.split('.')[:2])) >= (8, 4)" >nul 2>&1
 if errorlevel 1 (
     echo Installation des dependances...
     python -m pip install --upgrade pip

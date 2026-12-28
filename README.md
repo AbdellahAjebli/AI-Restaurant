@@ -2,10 +2,17 @@
 
 Application web de **vision artificielle** pour surveiller l'occupation d'un restaurant en temps réel à partir d'une vidéo MP4, d'une webcam PC ou d'un flux IP téléphone.
 
+## Utilisation
+1. Lance `run.bat` et ouvre `http://127.0.0.1:8000`.
+2. Dépose une vidéo ou une photo de la salle sur la page, ou choisis la webcam ou une caméra IP.
+
+C'est tout. L'application cherche les tables toute seule, les dessine sur l'image (vert libre, rouge occupée), compte les clients assis à chaque table et mesure leur temps. La recherche repart de zéro à chaque nouvelle vidéo.
+
 ## Fonctionnalités actuelles
+- **Mode automatique** : tables, places et clients trouvés sans zone à dessiner ni réglage (`app/autotables.py`, `app/seating.py`). La correction à la main reste possible en bas de page.
 - **Détection & tracking temps réel** avec **YOLO11** (`yolo11n.pt`) et OpenCV (identifiants uniques + compteur de FPS).
 - **Anti-faux positifs** : présence minimale configurable (`min_presence_seconds`) avant d'ouvrir une session d'occupation, et délai de grâce (`exit_grace_seconds`) avant libération.
-- **Éditeur interactif des zones de tables** directement dans le navigateur (clic souris sur l'image → sauvegarde à chaud dans `config.json`).
+- **Correction manuelle** des tables et du nombre de places dans le navigateur.
 - **Heatmap lissée et superposée** sur la vidéo (`GaussianBlur` + opacité configurable).
 - **Statistiques & historique SQLite** : courbe d'occupation en direct, résumé par table, export **CSV** et nettoyage de l'historique.
 - **Import vidéo** depuis le dashboard (sans renommage manuel).
@@ -21,10 +28,10 @@ Application web de **vision artificielle** pour surveiller l'occupation d'un res
    cd AI-Restaurant
    ```
 3. Placer une vidéo de test dans `data/` (ex. `data/restaurant.mp4`) **ou** l'importer directement depuis l'interface web.
-4. Double-cliquer sur `run.bat` (crée `.venv`, installe les dépendances si besoin et lance le serveur).
+4. Double-cliquer sur `run.bat` (crée `.venv`, installe ou met à jour les dépendances si besoin et lance le serveur).
 5. Ouvrir `http://127.0.0.1:8000`.
 
-Le modèle `yolo11n.pt` est téléchargé automatiquement par Ultralytics au premier lancement (connexion Internet requise la première fois).
+Au premier lancement, Ultralytics télécharge `yolo26m-seg.pt` et `yolo26s.pt` (75 Mo environ, connexion Internet requise cette fois-là).
 
 ## Structure du projet
 ```text
@@ -32,13 +39,14 @@ AI_Restaurant/
 ├── app/
 │   ├── main.py          # API FastAPI & streaming MJPEG
 │   ├── vision.py        # Pipeline YOLO11, tracking, zones, heatmap
+│   ├── autotables.py    # Trouve les tables d'une salle inconnue
+│   ├── seating.py       # Associe chaque client à une table et lisse le compte
 │   ├── staff.py         # Sépare les serveurs des clients
 │   ├── table_tracker.py # Identité stable des tables (mode table_states)
 │   └── database.py      # SQLite, sessions, statistiques & export CSV
 ├── static/
 │   ├── index.html       # Tableau de bord + éditeur de zones
 │   ├── style.css
-│   ├── plan.js          # Plan de salle illustré (tables placées selon la caméra)
 │   ├── fonts/           # Polices embarquées (fonctionne hors ligne)
 │   └── dashboard.js
 ├── tests/               # Tests unitaires
@@ -57,13 +65,39 @@ AI_Restaurant/
 │   └── GUIDE_COMPLET_A_Z.md              # Guide complet & plan du rapport
 ├── data/                # Vidéos de test & base SQLite (ignorés par Git)
 ├── models/best.pt       # Modèle YOLO11n entraîné sur l'état des tables
+├── models/leurres.pt    # Repère lampes, tableaux et comptoirs pris pour des tables (YOLOE-11s)
 ├── models/personnel.pt  # Modèle serveur / client
 ├── config.json          # Paramètres IA & polygones des tables
 ├── requirements.txt
 └── run.bat
 ```
 
+## Mode automatique : résultats par salle
+Mesure sur 12 photos de salles d'Open Images, jamais utilisées pour les réglages. Les tables visibles ont été comptées à l'œil par Claude.
+
+| Salle | Tables visibles | Trouvées | En trop |
+| --- | --- | --- | --- |
+| Salle de réception, vue large | 8 | 7 | 0 |
+| Banquet vu de haut | 11 | 8 | 1 |
+| Terrasse de nuit | 4 | 4 | 0 |
+| Salon de thé en bois | 5 | 3 | 0 |
+| Bar, vue basse | 4 | 2 | 0 |
+| Diner à banquettes | 6 | 6 | 0 |
+| Café, salle verte | 4 | 4 | 1 |
+| Café avec banquette | 5 | 4 | 0 |
+| Restaurant d'hôtel | 3 | 2 | 0 |
+| Salle bondée | 4 | 2 | 1 |
+| Restaurant avec miroirs | 2 | 1 | 2 |
+| Restaurant décoré | 2 | 2 | 0 |
+| **Total** | **58** | **45 (78 %)** | **5** |
+
+Ce qui marche le mieux : une caméra fixe, en hauteur, avec des tables bien visibles. Les tables cachées par des chaises ou des clients sont souvent manquées. Un miroir ou un comptoir peut être pris pour une table. Le nombre de places vient des chaises visibles : c'est une estimation.
+
+Une personne qui reste à une seule table est comptée comme cliente, même si sa tenue ressemble à celle d'un serveur : le modèle d'apparence se trompe souvent dans une salle sombre. Un serveur qui reste longtemps à la même table peut donc être compté.
+
 ## Résultats du modèle livré
+Ce modèle (`best.pt`) sert au mode « État des tables », choisi dans les réglages avancés.
+
 YOLO11n, `imgsz=640`, mesuré sur des images jamais vues pendant l'entraînement. « Avant » est le modèle entraîné sur les seules photos COCO, « après » le modèle livré, entraîné aussi sur 126 images de vidéo.
 
 | Test | mAP@50 avant | mAP@50 après | mAP@50-95 avant | mAP@50-95 après |
