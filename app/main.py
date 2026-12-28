@@ -59,6 +59,8 @@ class SettingsPayload(BaseModel):
     lost_table_seconds: float | None = None
     heatmap_alpha: float | None = None
     heatmap_blur: int | None = None
+    ignore_staff: bool | None = None
+    staff_threshold: float | None = None
 
 
 def _sanitize_filename(name: str) -> str:

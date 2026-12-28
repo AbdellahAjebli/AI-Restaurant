@@ -273,7 +273,7 @@ async function refresh() {
     el("avg").textContent = formatDuration(h.daily?.avg_duration);
     el("total").textContent = formatDuration(h.daily?.total_duration);
     el("tech").textContent = live
-      ? `${Number(s.fps || 0).toFixed(1).replace(".", ",")} images par seconde, ${s.device === "cpu" ? "processeur" : "carte graphique"}. ${s.people == null ? "Ce mode lit l'état des tables, sans compter les clients." : `${plural(s.unique_people || 0, "client différent", "clients différents")} depuis le début.`}`
+      ? `${Number(s.fps || 0).toFixed(1).replace(".", ",")} images par seconde, ${s.device === "cpu" ? "processeur" : "carte graphique"}. ${s.people == null ? "Ce mode lit l'état des tables, sans compter les clients." : `${plural(s.unique_people || 0, "client différent", "clients différents")} depuis le début.`}${s.staff == null ? "" : ` ${plural(s.staff, "serveur visible", "serveurs visibles")}.`}`
       : "";
 
     // À l'arrêt, le plan montre les tables dessinées dans l'éditeur.
@@ -336,6 +336,8 @@ async function loadConfig() {
     el("cfgLostTable").value = cfg.lost_table_seconds ?? 20;
     el("cfgHeatAlpha").value = cfg.heatmap_alpha ?? 0.65;
     el("cfgHeatBlur").value = cfg.heatmap_blur ?? 51;
+    el("cfgIgnoreStaff").checked = cfg.ignore_staff !== false;
+    el("cfgStaffThreshold").value = cfg.staff_threshold ?? 0.5;
     el("cfgLoop").checked = cfg.loop_video !== false;
   } catch (e) {
     console.log(e);
@@ -357,6 +359,8 @@ async function saveSettings() {
       lost_table_seconds: parseFloat(el("cfgLostTable").value),
       heatmap_alpha: parseFloat(el("cfgHeatAlpha").value),
       heatmap_blur: parseInt(el("cfgHeatBlur").value, 10),
+      ignore_staff: el("cfgIgnoreStaff").checked,
+      staff_threshold: parseFloat(el("cfgStaffThreshold").value),
       loop_video: el("cfgLoop").checked,
     };
     const r = await fetch("/api/config/settings", {

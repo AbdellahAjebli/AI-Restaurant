@@ -35,6 +35,9 @@ class TableSlot:
     last_seen: float
     is_zone: bool = False
     hits: int = 0
+    idle_state: str = "free"
+    staff_since: float | None = None
+    staff_seen: float = float("-inf")
     votes: deque = field(default_factory=lambda: deque(maxlen=7))
 
     @property
@@ -81,6 +84,22 @@ class TableRegistry:
                 return zone
         return None
 
+    def state_with_staff(self, box, now: float, hold: float = 5.0) -> str:
+        """État d'une table où l'on ne voit que des serveurs : celui d'avant leur arrivée.
+
+        Une table occupée le reste pendant `hold` secondes, car un serveur peut cacher les
+        clients. Au-delà, il n'y a personne d'autre que lui : elle reprend son état sans client.
+        """
+        slot = max(self.slots.values(), key=lambda s: iou(box, s.box), default=None)
+        if slot is None or iou(box, slot.box) < self.iou_threshold:
+            return "free"
+        if slot.staff_since is None or now - slot.staff_seen > 1.0:
+            slot.staff_since = now
+        slot.staff_seen = now
+        if slot.votes and slot.state == "occupied" and now - slot.staff_since < hold:
+            return "occupied"
+        return slot.idle_state
+
     def update(self, detections: list[tuple[tuple, str, float]], now: float) -> dict[str, float]:
         """Enregistre les détections (box, état, confiance). Renvoie {id de table: confiance}."""
         detections = sorted(detections, key=lambda d: -d[2])
@@ -111,6 +130,8 @@ class TableRegistry:
             slot.last_seen = now
             slot.hits += 1
             slot.votes.append(state)
+            if state != "occupied":
+                slot.idle_state = state
             seen[slot.id] = confidence
 
         # Une apparition trop brève est du bruit : elle ne devient pas une table.
