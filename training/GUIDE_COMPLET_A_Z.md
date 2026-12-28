@@ -27,16 +27,20 @@ Le dépôt contient un premier dataset et le modèle entraîné dessus (`models/
 ```powershell
 .venv\Scripts\python.exe training\build_dataset.py
 .venv\Scripts\python.exe training\train_local.py
-.venv\Scripts\python.exe training\evaluate_model.py --model models\best.pt --data datasets\table_states\data.yaml --split test --imgsz 640
+.venv\Scripts\python.exe training\evaluate_model.py --model models\best.pt --data datasets\table_states\data_photos.yaml --split test --imgsz 640
+.venv\Scripts\python.exe training\evaluate_model.py --model models\best.pt --data datasets\table_states\data_video.yaml --split test --imgsz 640
 ```
+
+Le modèle livré a été obtenu en deux temps : un entraînement sur les photos COCO, puis 20 époques de plus sur photos et vidéo réunies (mêmes réglages, `warmup_epochs=1`, `close_mosaic=5`). `train_local.py` et Colab repartent de `yolo11n.pt` sur l'ensemble, donc leurs chiffres seront un peu différents.
 
 Sur Google Colab, ouvre `training/AI_Restaurant_Training_Colab.ipynb`, choisis un GPU T4 et fais **Exécution > Tout exécuter** : aucun fichier à importer.
 
 ### Origine du dataset livré
-- **Images** : COCO 2017 (photos Flickr sous licences Creative Commons, indiquées image par image dans `training/dataset/annotations.json`). Elles ne sont pas copiées dans le dépôt, `build_dataset.py` les télécharge.
-- **Boîtes** : celles de la classe `dining table` de COCO.
-- **État** : proposé par une règle (personne qui touche la table, vaisselle ou nourriture dessus), puis relu visuellement par Claude, qui a écarté les images inadaptées et corrigé les états faux.
-- **Limite** : ce sont surtout des photos de repas et de salles à manger, pas des vues de caméra de restaurant.
+- **Photos** : COCO 2017 (photos Flickr sous licences Creative Commons, indiquées image par image dans `training/dataset/annotations.json`). Elles ne sont pas copiées dans le dépôt, `build_dataset.py` les télécharge.
+- **Vidéo** : 212 images d'une caméra fixe dans le coin café d'une école ([MEVA](https://mevadata.org), Kitware Inc. et IARPA, CC BY 4.0), livrées dans `training/dataset/meva_g421/`. Boîtes et états posés par Claude, jours séparés entre train, val et test.
+- **Boîtes des photos** : celles de la classe `dining table` de COCO.
+- **État des photos** : proposé par une règle (personne qui touche la table, vaisselle ou nourriture dessus), puis relu visuellement par Claude, qui a écarté les images inadaptées et corrigé les états faux.
+- **Limite** : les photos montrent surtout des repas et des salles à manger, et la vidéo vient d'une seule caméra, qui n'est pas dans un restaurant.
 
 ---
 

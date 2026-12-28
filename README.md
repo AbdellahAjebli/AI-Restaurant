@@ -43,6 +43,7 @@ AI_Restaurant/
 ├── training/
 │   ├── build_dataset.py                  # Télécharge et prépare le dataset livré
 │   ├── dataset/annotations.json          # Annotations d'état des tables (images COCO)
+│   ├── dataset/meva_g421/                # Images de vidéo annotées (MEVA, CC BY 4.0)
 │   ├── extract_frames.py                 # Extraction d'images sans doublons
 │   ├── split_dataset.py                  # Split train/val/test + stats classes
 │   ├── train_local.py                    # Entraînement GPU local
@@ -58,22 +59,31 @@ AI_Restaurant/
 ```
 
 ## Résultats du modèle livré
-Mesurés sur 64 images de test jamais vues pendant l'entraînement (YOLO11n, `imgsz=640`) :
+YOLO11n, `imgsz=640`, mesuré sur des images jamais vues pendant l'entraînement. « Avant » est le modèle entraîné sur les seules photos COCO, « après » le modèle livré, entraîné aussi sur 126 images de vidéo.
 
-| Classe | Précision | Rappel | mAP@50 | mAP@50-95 |
+| Test | mAP@50 avant | mAP@50 après | mAP@50-95 avant | mAP@50-95 après |
 | --- | --- | --- | --- | --- |
-| Toutes | 0,678 | 0,602 | 0,621 | 0,384 |
-| `table_libre` | 0,561 | 0,412 | 0,425 | 0,232 |
-| `table_occupee` | 0,707 | 0,576 | 0,612 | 0,407 |
-| `table_sale` | 0,766 | 0,818 | 0,826 | 0,512 |
+| Photos COCO (64 images) | 0,621 | 0,612 | 0,384 | 0,359 |
+| Vidéo, caméra fixe (40 images) | 0,153 | 0,864 | 0,070 | 0,577 |
 
-Le modèle repère surtout les tables proches et bien visibles, et manque souvent les petites tables du fond. Il a appris sur des photos COCO, pas sur des vues de caméra de restaurant : pour un usage réel, il faut le réentraîner avec des images du lieu.
+Détail du modèle livré (mAP@50) :
+
+| Classe | Photos | Vidéo |
+| --- | --- | --- |
+| `table_libre` | 0,364 | 0,905 |
+| `table_occupee` | 0,689 | 0,760 |
+| `table_sale` | 0,784 | 0,927 |
+
+La vidéo de test montre d'autres jours, mais la même caméra que l'entraînement : ce score ne prédit pas le résultat dans un autre lieu. Pour un usage réel, il faut réentraîner avec des images du restaurant.
+
+Images de vidéo : [MEVA dataset](https://mevadata.org), Kitware Inc. et IARPA, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), extraites, réduites et annotées pour ce projet ([détails](training/dataset/meva_g421/README.md)).
 
 ## Refaire ou améliorer l'entraînement
 ```bash
 python training/build_dataset.py
 python training/train_local.py
-python training/evaluate_model.py --model models/best.pt --data datasets/table_states/data.yaml --split test --imgsz 640
+python training/evaluate_model.py --model models/best.pt --data datasets/table_states/data_photos.yaml --split test --imgsz 640
+python training/evaluate_model.py --model models/best.pt --data datasets/table_states/data_video.yaml --split test --imgsz 640
 ```
 Ou ouvre `training/AI_Restaurant_Training_Colab.ipynb` dans Google Colab. Les règles d'annotation et l'entraînement sur tes propres vidéos sont dans **[training/GUIDE_COMPLET_A_Z.md](training/GUIDE_COMPLET_A_Z.md)**.
 
