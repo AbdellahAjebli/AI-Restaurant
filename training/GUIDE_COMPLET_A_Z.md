@@ -20,91 +20,45 @@ Ce guide regroupe **tout ce qu'il reste à faire** pour transformer ton projet e
 
 ---
 
-## Étape 1 — Collecter des photos & vidéos réelles
+## Raccourci — reproduire le modèle livré
 
-Pour un modèle fiable (qui ne fait pas du surapprentissage sur une seule vidéo) :
-- **Objectif minimum** : **300 à 600 images** annotées (idéal : **800–1200 images**).
-- **Diversité obligatoire** :
-  - Plusieurs angles (plan large, hauteur, oblique).
-  - Plusieurs éclairages (midi/soleil, soir/artificiel).
-  - Les **3 états bien représentés** :
-    - `table_libre` (propre, personne assise, prête à accueillir)
-    - `table_occupee` (clients assis à table)
-    - `table_sale` (personne assise, mais assiettes/verres/déchets encore présents)
-- **Sources** :
-  - Tes propres vidéos courtes filmées avec un téléphone (avec accord du lieu, ou mise en scène simple dans une cafétéria/salle de cours/maison !).
-  - Datasets publics complémentaires sur **Roboflow Universe** (mots-clés : `restaurant table occupancy`, `empty dirty table`, `dining table detection`).
-- **Bon sens / éthique** : évite de diffuser des visages identifiables sur GitHub (les vidéos dans `data/` sont déjà ignorées par `.gitignore`).
-
----
-
-## Étape 2 — Extraire les images depuis tes vidéos
-
-Place tes vidéos dans `AI_Restaurant/data/`, puis lance :
+Le dépôt contient un premier dataset et le modèle entraîné dessus (`models/best.pt`). Pour tout refaire :
 
 ```powershell
-cd C:\Users\HP\OneDrive\Desktop\AI_Restaurant_Project\AI_Restaurant
-.venv\Scripts\python.exe training\extract_frames.py --input data --interval 1.5 --min-diff 2.5
+.venv\Scripts\python.exe training\build_dataset.py
+.venv\Scripts\python.exe training\train_local.py
+.venv\Scripts\python.exe training\evaluate_model.py --model models\best.pt --data datasets\table_states\data.yaml --split test --imgsz 640
 ```
 
-- `--interval 1.5` : prend 1 image toutes les 1,5 secondes.
-- `--min-diff 2.5` : ignore automatiquement les images presque identiques.
-- Résultat : toutes les images `.jpg` vont dans `datasets/raw_images/`.
+Sur Google Colab, ouvre `training/AI_Restaurant_Training_Colab.ipynb`, choisis un GPU T4 et fais **Exécution > Tout exécuter** : aucun fichier à importer.
+
+### Origine du dataset livré
+- **Images** : COCO 2017 (photos Flickr sous licences Creative Commons, indiquées image par image dans `training/dataset/annotations.json`). Elles ne sont pas copiées dans le dépôt, `build_dataset.py` les télécharge.
+- **Boîtes** : celles de la classe `dining table` de COCO.
+- **État** : proposé par une règle (personne qui touche la table, vaisselle ou nourriture dessus), puis relu visuellement par Claude, qui a écarté les images inadaptées et corrigé les états faux.
+- **Limite** : ce sont surtout des photos de repas et de salles à manger, pas des vues de caméra de restaurant.
 
 ---
 
-## Étape 3 — Annoter les 3 classes (`table_libre`, `table_occupee`, `table_sale`)
+## Étapes 1 à 5 — Améliorer le modèle avec tes propres vidéos
 
-Outil recommandé : **Roboflow** (gratuit, simple, dans le navigateur) ou **CVAT**.
+C'est l'amélioration la plus utile : quelques centaines d'images prises par la caméra réelle.
 
-1. Crée un projet **Object Detection** sur https://roboflow.com
-2. Importe les images de `datasets/raw_images/`.
-3. Crée **exactement** ces 3 noms de classes (respecte l'orthographe) :
-   - `table_libre`
-   - `table_occupee`
-   - `table_sale`
-4. **Règles d'annotation cohérentes** (très important pour le score mAP !) :
-   - Encadre **la table entière + ses chaises immédiates** si des clients y sont assis.
-   - Si un client est assis (même seul) → `table_occupee`.
-   - Si un serveur passe juste à côté sans client assis et table propre → `table_libre`.
-   - Si aucun client n'est assis mais il reste assiettes/verres/serviettes → `table_sale`.
-   - Si la table est partiellement cachée à plus de 30 %, annote quand même la partie visible (le modèle apprendra à gérer l'occultation).
-5. **Si tu utilises Roboflow** : exporte au format **YOLOv11** (avec option *70% train / 20% valid / 10% test*).
-   - Tu peux ensuite uploader le `.zip` directement dans le notebook Colab !
-6. **Si tu annotes en local (LabelImg / CVAT)** : passe à l'étape 4.
-
----
-
-## Étape 4 — Découper en `train / val / test` (si annotation locale)
-
-```powershell
-.venv\Scripts\python.exe training\split_dataset.py --images datasets\annotated\images --labels datasets\annotated\labels
-```
-
-Le script vérifie :
-- Chaque fichier `.txt` YOLO (coordonnées dans `[0, 1]`, classes valides `0, 1, 2`).
-- La **distribution des classes** (note ces chiffres pour ton rapport !).
-- Génère `datasets/table_states/` et son `data.yaml`.
-
-Puis compresse le dossier `datasets/table_states/` en `table_states.zip`.
-
----
-
-## Étape 5 — Entraîner YOLO11 sur Google Colab (GPU gratuit)
-
-Ton PC n'a pas de GPU CUDA, donc Google Colab est beaucoup plus rapide (10–25 min au lieu de plusieurs heures).
-
-1. Ouvre https://colab.research.google.com
-2. Clique sur **Importer un notebook** → choisis `training/AI_Restaurant_Training_Colab.ipynb`.
-3. Active le GPU : **Exécution → Modifier le type d'exécution → GPU T4**.
-4. Exécute les cellules dans l'ordre :
-   - Cellule 1 : installation Ultralytics + vérification GPU.
-   - Cellule 2 : upload `table_states.zip` (ou option API Roboflow).
-   - Cellule 4 : entraînement **YOLO11n** (`epochs=80`, `patience=20`).
-   - Cellule 5 : affiche les courbes (`results.png`, matrice de confusion, PR curve, prédictions).
-   - Cellule 6 : affiche les scores officiels sur **`test`** (`mAP@50`, `mAP@50-95`, `Precision`, `Recall`).
-   - Cellule 7 (bonus !) : compare **YOLO11n vs YOLO11s**.
-   - Cellule 8 : télécharge **`best.pt`** et **`rapport_metriques_yolo11.zip`**.
+1. **Collecter** : plusieurs moments de la journée, éclairages et angles, avec l'accord du lieu. Ne publie pas de visages identifiables.
+2. **Extraire** les images :
+   ```powershell
+   .venv\Scripts\python.exe training\extract_frames.py --input data --interval 1.5 --min-diff 2.5
+   ```
+3. **Annoter** sur Roboflow ou CVAT, avec exactement ces règles :
+   - `table_occupee` : au moins une personne assise à la table.
+   - `table_sale` : personne à la table, mais nourriture ou vaisselle utilisée dessus.
+   - `table_libre` : personne à la table, table vide ou proprement dressée.
+   - Encadre la table, y compris quand elle est en partie cachée.
+4. **Découper** en train / val / test :
+   ```powershell
+   .venv\Scripts\python.exe training\split_dataset.py --images datasets\annotated\images --labels datasets\annotated\labels --output datasets\mon_restaurant
+   ```
+5. **Entraîner** : dans Colab avec la cellule « Utiliser tes propres images », ou en local avec `train_local.py --data datasets\mon_restaurant\data.yaml --model models\best.pt`.
 
 ---
 
@@ -120,6 +74,8 @@ Ton PC n'a pas de GPU CUDA, donc Google Colab est beaucoup plus rapide (10–25 
    - **Modèle (.pt)** : `models/best.pt`
    - Clique sur **Appliquer les paramètres**.
 4. Lance l'analyse : tu verras directement les tables détectées en **vert (`LIBRE`)**, **rouge (`OCCUPEE`)** et **orange (`A NETTOYER`)** !
+
+Une table garde son numéro tant qu'elle reste au même endroit, même si quelqu'un la cache un moment. Si tu dessines une zone autour d'elle, elle prend le nom de la zone. Le réglage **Mémoire d'une table masquée** fixe combien de temps une table cachée garde son dernier état.
 
 ---
 

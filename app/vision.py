@@ -326,7 +326,20 @@ class Vision:
     def loop(self):
         try:
             prev_ts = time.perf_counter()
+            clock_start, frames_read = prev_ts, 0
+            source_fps = self.cap.get(cv2.CAP_PROP_FPS) if self.video_mode else 0.0
+            if not 1.0 <= source_fps <= 240.0:
+                source_fps = 0.0
             while self.running:
+                if source_fps:
+                    # Fichier vidéo lu en temps réel, sinon les durées d'occupation sont fausses :
+                    # on attend si l'analyse est en avance, on saute des images si elle est en retard.
+                    due = (time.perf_counter() - clock_start) * source_fps
+                    if frames_read > due:
+                        time.sleep((frames_read - due) / source_fps)
+                    while frames_read + 1 < due and self.cap.grab():
+                        frames_read += 1
+                frames_read += 1
                 ok, frame = self.cap.read()
                 if not ok or frame is None:
                     if self.video_mode and self.get_config().get("loop_video", True):
@@ -334,6 +347,7 @@ class Vision:
                         self._reset_tracker()
                         self.registry.clear_votes()
                         self.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                        clock_start, frames_read = time.perf_counter(), 1
                         ok, frame = self.cap.read()
                     if not ok or frame is None:
                         self.error = "Aucune image disponible : la vidéo est vide, illisible ou arrivée à sa fin."
@@ -350,7 +364,10 @@ class Vision:
                 min_presence = float(cfg.get("min_presence_seconds", 2.5))
                 exit_grace = float(cfg.get("exit_grace_seconds", 2.5))
 
+                first_load = self.model is None or self.loaded_model_name != model_name
                 model = self._ensure_model(model_name)
+                if first_load:
+                    clock_start, frames_read = time.perf_counter(), 1
 
                 h, w = frame.shape[:2]
                 if self.heat is None or self.heat.shape != (h, w):

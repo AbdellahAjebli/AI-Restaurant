@@ -17,12 +17,14 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Fine-tuning YOLO11 pour AI Restaurant.")
-    parser.add_argument("--data", default=str(ROOT / "training" / "data.yaml"), help="Chemin vers data.yaml.")
+    parser.add_argument("--data", default=str(ROOT / "datasets" / "table_states" / "data.yaml"), help="Chemin vers data.yaml.")
     parser.add_argument("--model", default="yolo11n.pt", help="Modèle de base (yolo11n.pt, yolo11s.pt...).")
     parser.add_argument("--epochs", type=int, default=80, help="Nombre d'époques.")
     parser.add_argument("--imgsz", type=int, default=640, help="Taille des images.")
     parser.add_argument("--batch", type=int, default=16, help="Taille de batch.")
     parser.add_argument("--patience", type=int, default=20, help="Arrêt anticipé si stagnation.")
+    parser.add_argument("--freeze", type=int, default=10, help="Nombre de couches gelées (0 = aucune).")
+    parser.add_argument("--lr0", type=float, default=0.0004, help="Taux d'apprentissage initial.")
     parser.add_argument("--device", default="auto", help="auto, cpu, 0...")
     parser.add_argument("--name", default="table_states_yolo11n", help="Nom du run dans runs/detect/.")
     args = parser.parse_args()
@@ -40,6 +42,15 @@ def main() -> None:
         device=device,
         project=str(ROOT / "runs" / "detect"),
         name=args.name,
+        # Petit dataset : backbone gelé et apprentissage doux. Avec les réglages
+        # automatiques, l'entraînement est instable et le mAP s'effondre.
+        freeze=args.freeze,
+        optimizer="AdamW",
+        lr0=args.lr0,
+        lrf=0.05,
+        cos_lr=True,
+        warmup_epochs=2,
+        warmup_bias_lr=0.0,
         # Augmentations adaptées à un restaurant (éclairage, angle, monde)
         hsv_h=0.015,
         hsv_s=0.6,
@@ -62,7 +73,7 @@ def main() -> None:
         shutil.copy2(best_path, dest)
         print(f"[OK] Meilleur modèle copié vers : {dest}")
 
-    print("\n[INFO] Évaluation sur le split test/val...")
+    print("\n[INFO] Évaluation sur le split val...")
     metrics = YOLO(str(best_path)).val(data=args.data, imgsz=args.imgsz, device=device)
     print(f"  mAP@50    : {metrics.box.map50:.4f}")
     print(f"  mAP@50-95 : {metrics.box.map:.4f}")
