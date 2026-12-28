@@ -1,0 +1,34 @@
+{
+  "timestamp": "2026-12-28T19:56:32",
+  "model": "best.pt",
+  "device": "cpu",
+  "torch_cuda": false,
+  "dataset_evaluation": {
+    "data_yaml": "data_video.yaml",
+    "split": "test",
+    "mAP50": 0.8639,
+    "mAP50_95": 0.577,
+    "precision": 0.7697,
+    "recall": 0.8045,
+    "per_class": {
+      "table_libre": {
+        "precision": 0.7543,
+        "recall": 0.8235,
+        "mAP50": 0.9053,
+        "mAP50_95": 0.5936
+      },
+      "table_occupee": {
+        "precision": 0.7406,
+        "recall": 0.6566,
+        "mAP50": 0.7595,
+        "mAP50_95": 0.4675
+      },
+      "table_sale": {
+        "precision": 0.8141,
+        "recall": 0.9334,
+        "mAP50": 0.927,
+        "mAP50_95": 0.6699
+      }
+    }
+  }
+}

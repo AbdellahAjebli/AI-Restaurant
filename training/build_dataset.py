@@ -1,7 +1,11 @@
 """Reconstruit le dataset YOLO `datasets/table_states` à partir des annotations du dépôt.
 
-Les images viennent de COCO 2017 et ne sont pas redistribuées ici : ce script les
-télécharge depuis le stockage officiel, puis écrit les labels et `data.yaml`.
+Deux sources :
+- des photos COCO 2017, non redistribuées ici : ce script les télécharge depuis le stockage officiel ;
+- des images de vidéo MEVA (caméra fixe d'un espace café, CC BY 4.0), livrées dans `dataset/meva_g421/`.
+
+Il écrit les labels et trois fichiers : `data.yaml` (tout), `data_photos.yaml` et `data_video.yaml`
+(mêmes images d'entraînement, mais test limité à une seule source).
 
 Exemple :
     python training/build_dataset.py
@@ -19,6 +23,7 @@ import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
 ANNOTATIONS = Path(__file__).resolve().parent / "dataset" / "annotations.json"
+VIDEO_DIR = Path(__file__).resolve().parent / "dataset" / "meva_g421"
 BASE_URL = "https://s3.amazonaws.com/images.cocodataset.org"
 
 
@@ -43,7 +48,7 @@ def main() -> None:
     parser.add_argument("--workers", type=int, default=16)
     args = parser.parse_args()
 
-    out_dir = Path(args.output)
+    out_dir = Path(args.output).resolve()
     data = json.loads(ANNOTATIONS.read_text(encoding="utf-8"))
     names = data["classes"]
     for split in ("train", "val", "test"):
@@ -53,12 +58,21 @@ def main() -> None:
     images: Counter[str] = Counter()
     boxes: Counter[tuple[str, int]] = Counter()
     jobs = []
-    for item in data["images"]:
+    test_lists: dict[str, list[str]] = {"photos": [], "video": []}
+    video = json.loads((VIDEO_DIR / "annotations.json").read_text(encoding="utf-8"))
+    for item in data["images"] + video["images"]:
         split = item["split"]
         lines = [" ".join(str(v) for v in box) for box in item["boxes"]]
         label = out_dir / "labels" / split / (Path(item["file"]).stem + ".txt")
         label.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        jobs.append((f"{BASE_URL}/{item['source']}/{item['file']}", out_dir / "images" / split / item["file"]))
+        dest = out_dir / "images" / split / item["file"]
+        from_video = "video" in item
+        if from_video:
+            shutil.copy2(VIDEO_DIR / item["file"], dest)
+        else:
+            jobs.append((f"{BASE_URL}/{item['source']}/{item['file']}", dest))
+        if split == "test":
+            test_lists["video" if from_video else "photos"].append(dest.as_posix())
         images[split] += 1
         boxes.update((split, box[0]) for box in item["boxes"])
 
@@ -66,9 +80,15 @@ def main() -> None:
     with ThreadPoolExecutor(args.workers) as pool:
         list(pool.map(lambda job: download(*job), jobs))
 
-    yaml_lines = [f"path: {out_dir.resolve().as_posix()}", "train: images/train", "val: images/val", "test: images/test", "names:"]
-    yaml_lines += [f"  {i}: {name}" for i, name in enumerate(names)]
-    (out_dir / "data.yaml").write_text("\n".join(yaml_lines) + "\n", encoding="utf-8")
+    def write_yaml(name: str, test: str) -> None:
+        lines = [f"path: {out_dir.as_posix()}", "train: images/train", "val: images/val", f"test: {test}", "names:"]
+        lines += [f"  {i}: {n}" for i, n in enumerate(names)]
+        (out_dir / name).write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    write_yaml("data.yaml", "images/test")
+    for source, paths in test_lists.items():
+        (out_dir / f"test_{source}.txt").write_text("\n".join(paths) + "\n", encoding="utf-8")
+        write_yaml(f"data_{source}.yaml", f"test_{source}.txt")
 
     print(f"{'split':8s}{'images':>8s}" + "".join(f"{n:>16s}" for n in names))
     for split in ("train", "val", "test"):
