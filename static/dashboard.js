@@ -180,8 +180,9 @@ function renderSummary(byTable) {
 async function refresh() {
   try {
     const s = await (await fetch("/api/stats")).json();
-    el("people").textContent = s.people || 0;
-    el("uniquePeople").textContent = `IDs uniques : ${s.unique_people || 0}`;
+    const countsPeople = s.model_mode !== "table_states";
+    el("people").textContent = countsPeople ? (s.people || 0) : "—";
+    el("uniquePeople").textContent = countsPeople ? `IDs uniques : ${s.unique_people || 0}` : "Non compté dans ce mode";
     el("busy").textContent = s.occupied_tables || 0;
     el("totalTables").textContent = `Sur ${s.total_tables || 0} table(s)`;
     el("free").textContent = s.free_tables || 0;
@@ -229,7 +230,7 @@ async function refresh() {
             label = `CONFIRMATION (${t.duration_seconds || 0}s)`;
           }
           return `<div class="table-card">
-            <div><b>${esc(t.name)}</b><br><small>${t.people || 0} personne(s)</small></div>
+            <div><b>${esc(t.name)}</b><br><small>${t.people == null ? "État lu par le modèle" : `${t.people} personne(s)`}</small></div>
             <span class="${cls}">${label}</span>
           </div>`;
         }).join("")
@@ -285,6 +286,7 @@ async function loadConfig() {
     el("cfgAnchor").value = cfg.anchor || "bottom";
     el("cfgMinPresence").value = cfg.min_presence_seconds ?? 2.5;
     el("cfgExitGrace").value = cfg.exit_grace_seconds ?? 2.5;
+    el("cfgLostTable").value = cfg.lost_table_seconds ?? 20;
     el("cfgHeatAlpha").value = cfg.heatmap_alpha ?? 0.65;
     el("cfgHeatBlur").value = cfg.heatmap_blur ?? 51;
     el("cfgLoop").checked = cfg.loop_video !== false;
@@ -305,6 +307,7 @@ async function saveSettings() {
       anchor: el("cfgAnchor").value,
       min_presence_seconds: parseFloat(el("cfgMinPresence").value),
       exit_grace_seconds: parseFloat(el("cfgExitGrace").value),
+      lost_table_seconds: parseFloat(el("cfgLostTable").value),
       heatmap_alpha: parseFloat(el("cfgHeatAlpha").value),
       heatmap_blur: parseInt(el("cfgHeatBlur").value, 10),
       loop_video: el("cfgLoop").checked,

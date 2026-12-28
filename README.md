@@ -9,7 +9,8 @@ Application web de **vision artificielle** pour surveiller l'occupation d'un res
 - **Heatmap lissée et superposée** sur la vidéo (`GaussianBlur` + opacité configurable).
 - **Statistiques & historique SQLite** : courbe d'occupation en direct, résumé par table, export **CSV** et nettoyage de l'historique.
 - **Import vidéo** depuis le dashboard (sans renommage manuel).
-- **Prêt pour un modèle personnalisé (`best.pt`)** : mode `table_states` (`table_libre`, `table_occupee`, `table_sale` / à nettoyer) activable dans les paramètres IA.
+- **Modèle entraîné sur l'état des tables (`models/best.pt`)** : mode `table_states` (`table_libre`, `table_occupee`, `table_sale` / à nettoyer) activable dans les paramètres IA.
+- **Identité stable des tables** : une table masquée un moment garde son numéro et sa visite en cours.
 
 ## Installation (Windows)
 1. Installer Python 3.10+ (64 bits).
@@ -30,12 +31,16 @@ AI_Restaurant/
 ├── app/
 │   ├── main.py          # API FastAPI & streaming MJPEG
 │   ├── vision.py        # Pipeline YOLO11, tracking, zones, heatmap
+│   ├── table_tracker.py # Identité stable des tables (mode table_states)
 │   └── database.py      # SQLite, sessions, statistiques & export CSV
 ├── static/
 │   ├── index.html       # Dashboard web + éditeur de zones
 │   ├── style.css
 │   └── dashboard.js
+├── tests/               # Tests unitaires
 ├── training/
+│   ├── build_dataset.py                  # Télécharge et prépare le dataset livré
+│   ├── dataset/annotations.json          # Annotations d'état des tables (images COCO)
 │   ├── extract_frames.py                 # Extraction d'images sans doublons
 │   ├── split_dataset.py                  # Split train/val/test + stats classes
 │   ├── train_local.py                    # Entraînement GPU local
@@ -44,16 +49,33 @@ AI_Restaurant/
 │   ├── AI_Restaurant_Training_Colab.ipynb # Notebook GPU prêt à lancer
 │   └── GUIDE_COMPLET_A_Z.md              # Guide complet & plan du rapport
 ├── data/                # Vidéos de test & base SQLite (ignorés par Git)
-├── models/              # Futur modèle entraîné best.pt (ignoré par Git)
+├── models/best.pt       # Modèle YOLO11n entraîné sur l'état des tables
 ├── config.json          # Paramètres IA & polygones des tables
 ├── requirements.txt
 └── run.bat
 ```
 
-## Entraînement personnalisé (de A à Z)
-Suis le guide détaillé dans **[training/GUIDE_COMPLET_A_Z.md](training/GUIDE_COMPLET_A_Z.md)** :
-1. Extraire des images depuis tes vidéos (`training/extract_frames.py`).
-2. Annoter les 3 classes (`table_libre`, `table_occupee`, `table_sale`) sur Roboflow ou CVAT.
-3. Entraîner YOLO11 sur Google Colab avec `training/AI_Restaurant_Training_Colab.ipynb`.
-4. Placer `best.pt` dans `models/` et activer le mode `table_states` dans **Paramètres IA**.
-5. Lancer `training/evaluate_model.py` pour obtenir les chiffres du rapport (`mAP@50`, `Precision`, `Recall`, FPS).
+## Résultats du modèle livré
+Mesurés sur 64 images de test jamais vues pendant l'entraînement (YOLO11n, `imgsz=640`) :
+
+| Classe | Précision | Rappel | mAP@50 | mAP@50-95 |
+| --- | --- | --- | --- | --- |
+| Toutes | 0,678 | 0,602 | 0,621 | 0,384 |
+| `table_libre` | 0,561 | 0,412 | 0,425 | 0,232 |
+| `table_occupee` | 0,707 | 0,576 | 0,612 | 0,407 |
+| `table_sale` | 0,766 | 0,818 | 0,826 | 0,512 |
+
+Le modèle repère surtout les tables proches et bien visibles, et manque souvent les petites tables du fond. Il a appris sur des photos COCO, pas sur des vues de caméra de restaurant : pour un usage réel, il faut le réentraîner avec des images du lieu.
+
+## Refaire ou améliorer l'entraînement
+```bash
+python training/build_dataset.py
+python training/train_local.py
+python training/evaluate_model.py --model models/best.pt --data datasets/table_states/data.yaml --split test --imgsz 640
+```
+Ou ouvre `training/AI_Restaurant_Training_Colab.ipynb` dans Google Colab. Les règles d'annotation et l'entraînement sur tes propres vidéos sont dans **[training/GUIDE_COMPLET_A_Z.md](training/GUIDE_COMPLET_A_Z.md)**.
+
+## Tests
+```bash
+python -m unittest discover tests
+```

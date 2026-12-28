@@ -1,0 +1,43 @@
+{
+  "timestamp": "2026-12-28T14:53:34",
+  "model": "best.pt",
+  "device": "cpu",
+  "torch_cuda": false,
+  "video_benchmark": {
+    "video": "bench.mp4",
+    "frames_tested": 60,
+    "imgsz": 640,
+    "device": "cpu",
+    "avg_latency_ms": 29.77,
+    "avg_fps": 33.59,
+    "avg_detections_per_frame": 1.2
+  },
+  "dataset_evaluation": {
+    "data_yaml": "data.yaml",
+    "split": "test",
+    "mAP50": 0.6209,
+    "mAP50_95": 0.3837,
+    "precision": 0.6781,
+    "recall": 0.602,
+    "per_class": {
+      "table_libre": {
+        "precision": 0.5609,
+        "recall": 0.4118,
+        "mAP50": 0.425,
+        "mAP50_95": 0.2319
+      },
+      "table_occupee": {
+        "precision": 0.7074,
+        "recall": 0.5758,
+        "mAP50": 0.6121,
+        "mAP50_95": 0.4071
+      },
+      "table_sale": {
+        "precision": 0.7659,
+        "recall": 0.8184,
+        "mAP50": 0.8257,
+        "mAP50_95": 0.5122
+      }
+    }
+  }
+}

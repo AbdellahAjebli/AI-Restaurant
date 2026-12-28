@@ -10,6 +10,7 @@ import torch
 from ultralytics import YOLO
 
 from app import database
+from app.table_tracker import TableRegistry
 
 ROOT = Path(__file__).resolve().parents[1]
 CONFIG_PATH = ROOT / "config.json"
@@ -24,6 +25,7 @@ DEFAULT_CONFIG = {
     "anchor": "bottom",
     "min_presence_seconds": 2.5,
     "exit_grace_seconds": 2.5,
+    "lost_table_seconds": 20.0,
     "heatmap_alpha": 0.65,
     "heatmap_blur": 51,
     "state_classes": {
@@ -88,6 +90,7 @@ class Vision:
         self.last_seen = {}
         self.pending_since = {}
         self.states = {}
+        self.registry = TableRegistry()
 
     def _load_config(self):
         cfg = json.loads(json.dumps(DEFAULT_CONFIG))
@@ -167,6 +170,8 @@ class Vision:
                 self.cfg["min_presence_seconds"] = round(max(0.0, min(60.0, float(updates["min_presence_seconds"]))), 1)
             if "exit_grace_seconds" in updates:
                 self.cfg["exit_grace_seconds"] = round(max(0.0, min(60.0, float(updates["exit_grace_seconds"]))), 1)
+            if "lost_table_seconds" in updates:
+                self.cfg["lost_table_seconds"] = round(max(0.0, min(600.0, float(updates["lost_table_seconds"]))), 1)
             if "heatmap_alpha" in updates:
                 self.cfg["heatmap_alpha"] = round(max(0.1, min(1.0, float(updates["heatmap_alpha"]))), 2)
             if "heatmap_blur" in updates:
@@ -220,6 +225,7 @@ class Vision:
             self.last_timeline_ts = 0.0
             self.last_kind = kind
             self.last_value = value
+            self.registry = TableRegistry()
 
         if kind == "video":
             p = Path(value.strip() or "data/restaurant.mp4")
@@ -320,13 +326,28 @@ class Vision:
     def loop(self):
         try:
             prev_ts = time.perf_counter()
+            clock_start, frames_read = prev_ts, 0
+            source_fps = self.cap.get(cv2.CAP_PROP_FPS) if self.video_mode else 0.0
+            if not 1.0 <= source_fps <= 240.0:
+                source_fps = 0.0
             while self.running:
+                if source_fps:
+                    # Fichier vidéo lu en temps réel, sinon les durées d'occupation sont fausses :
+                    # on attend si l'analyse est en avance, on saute des images si elle est en retard.
+                    due = (time.perf_counter() - clock_start) * source_fps
+                    if frames_read > due:
+                        time.sleep((frames_read - due) / source_fps)
+                    while frames_read + 1 < due and self.cap.grab():
+                        frames_read += 1
+                frames_read += 1
                 ok, frame = self.cap.read()
                 if not ok or frame is None:
                     if self.video_mode and self.get_config().get("loop_video", True):
                         self._close_all_sessions()
                         self._reset_tracker()
+                        self.registry.clear_votes()
                         self.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                        clock_start, frames_read = time.perf_counter(), 1
                         ok, frame = self.cap.read()
                     if not ok or frame is None:
                         self.error = "Aucune image disponible : la vidéo est vide, illisible ou arrivée à sa fin."
@@ -343,7 +364,10 @@ class Vision:
                 min_presence = float(cfg.get("min_presence_seconds", 2.5))
                 exit_grace = float(cfg.get("exit_grace_seconds", 2.5))
 
+                first_load = self.model is None or self.loaded_model_name != model_name
                 model = self._ensure_model(model_name)
+                if first_load:
+                    clock_start, frames_read = time.perf_counter(), 1
 
                 h, w = frame.shape[:2]
                 if self.heat is None or self.heat.shape != (h, w):
@@ -358,69 +382,73 @@ class Vision:
                 dirty = 0
 
                 if model_mode == "table_states":
-                    result = model.track(
+                    result = model.predict(
                         frame,
-                        persist=True,
                         conf=conf,
                         imgsz=imgsz,
                         device=device,
+                        agnostic_nms=True,
                         verbose=False,
                     )[0]
+                    lost_after = float(cfg.get("lost_table_seconds", 20.0))
+                    if self.registry.set_zones(cfg.get("tables", [])):
+                        self._close_all_sessions()
                     state_classes = cfg.get("state_classes", DEFAULT_CONFIG["state_classes"])
                     names = result.names or {}
-                    active_ids = set()
-                    if result.boxes is not None and result.boxes.xyxy is not None:
-                        boxes = result.boxes.xyxy.cpu().numpy()
-                        classes = result.boxes.cls.int().cpu().tolist() if result.boxes.cls is not None else [0] * len(boxes)
-                        confs = result.boxes.conf.cpu().tolist() if result.boxes.conf is not None else [0.0] * len(boxes)
-                        ids = result.boxes.id.int().cpu().tolist() if result.boxes.id is not None else list(range(1, len(boxes) + 1))
-                        for b, cls_id, score, tid_num in zip(boxes, classes, confs, ids):
-                            x1, y1, x2, y2 = map(int, b)
-                            label = names.get(cls_id, str(cls_id))
-                            state = self._classify_table_state(label, state_classes)
-                            tid = f"AUTO-{tid_num}"
-                            active_ids.add(tid)
-                            if state == "occupied":
-                                is_busy, pending, dur = self._update_session_state(
-                                    tid, True, now, min_presence, exit_grace
-                                )
-                                color = (40, 60, 240)
-                                status_text = f"OCCUPEE ({dur}s)" if is_busy else "OCCUPEE..."
-                                occupied += 1
-                                cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
-                                cv2.circle(self.heat, (cx, cy), heat_radius, 1.0, -1)
-                            elif state == "dirty":
-                                is_busy, pending, dur = self._update_session_state(
-                                    tid, False, now, min_presence, exit_grace
-                                )
-                                color = (0, 175, 255)
-                                status_text = "A NETTOYER"
-                                dirty += 1
-                            else:
-                                is_busy, pending, dur = self._update_session_state(
-                                    tid, False, now, min_presence, exit_grace
-                                )
-                                color = (50, 210, 90)
-                                status_text = "LIBRE"
+                    detections = []
+                    if result.boxes is not None:
+                        for b, cls_id, score in zip(
+                            result.boxes.xyxyn.cpu().tolist(),
+                            result.boxes.cls.int().cpu().tolist(),
+                            result.boxes.conf.cpu().tolist(),
+                        ):
+                            state = self._classify_table_state(names.get(cls_id, str(cls_id)), state_classes)
+                            detections.append((tuple(b), state, score))
+                    seen = self.registry.update(detections, now)
+                    slots = self.registry.confirmed(now, lost_after)
 
-                            cv2.rectangle(out, (x1, y1), (x2, y2), color, 3)
-                            self._draw_label(out, f"Table {tid_num} · {status_text} {int(score*100)}%", (x1, y1 - 6), color)
-                            table_data.append(
-                                {
-                                    "id": tid,
-                                    "name": f"Table {tid_num}",
-                                    "state": state,
-                                    "occupied": state == "occupied",
-                                    "pending": False,
-                                    "people": 1 if state == "occupied" else 0,
-                                    "duration_seconds": dur,
-                                }
-                            )
-                    # Close stale auto sessions
+                    for slot in slots:
+                        tid = slot.id
+                        visible = tid in seen
+                        # Table masquée : on garde son dernier état au lieu de clore la visite.
+                        is_busy, pending, dur = self._update_session_state(
+                            tid, slot.state == "occupied", now, min_presence, exit_grace
+                        )
+                        if is_busy:
+                            state, color, status_text = "occupied", (40, 60, 240), f"OCCUPEE ({dur}s)"
+                            occupied += 1
+                        elif pending:
+                            state, color, status_text = "pending", (0, 190, 255), f"CONFIRM. {dur}s"
+                        elif slot.state == "dirty":
+                            state, color, status_text = "dirty", (0, 175, 255), "A NETTOYER"
+                            dirty += 1
+                        else:
+                            state, color, status_text = "free", (50, 210, 90), "LIBRE"
+
+                        x1, y1, x2, y2 = (int(v * s) for v, s in zip(slot.box, (w, h, w, h)))
+                        if visible and slot.state == "occupied":
+                            cv2.circle(self.heat, ((x1 + x2) // 2, (y1 + y2) // 2), heat_radius, 1.0, -1)
+                        suffix = f"{int(seen[tid] * 100)}%" if visible else "(masquee)"
+                        cv2.rectangle(out, (x1, y1), (x2, y2), color, 3 if visible else 1)
+                        self._draw_label(out, f"{slot.name} - {status_text} {suffix}", (x1, y1 - 6), color)
+                        table_data.append(
+                            {
+                                "id": tid,
+                                "name": slot.name,
+                                "state": state,
+                                "occupied": bool(is_busy),
+                                "pending": bool(pending),
+                                "people": None,
+                                "duration_seconds": int(dur),
+                            }
+                        )
+
+                    # Tables perdues depuis trop longtemps : leur visite se termine.
+                    active_ids = {slot.id for slot in slots}
                     for tid in list(self.sessions.keys()):
-                        if tid.startswith("AUTO-") and tid not in active_ids:
+                        if tid not in active_ids:
                             self._update_session_state(tid, False, now, min_presence, exit_grace)
-                    people_count = occupied
+                    people_count = None
                 else:
                     result = model.track(
                         frame,
@@ -488,7 +516,7 @@ class Vision:
                         cv2.polylines(out, [poly], True, color, 3)
                         self._draw_label(
                             out,
-                            f"{t['name']} · {status_txt} ({count})",
+                            f"{t['name']} - {status_txt} ({count})",
                             (poly[0][0], poly[0][1] - 6),
                             color,
                             0.5,
@@ -515,9 +543,10 @@ class Vision:
                 free_tables = max(0, total - occupied - dirty)
                 rate = round(100.0 * occupied / total, 1) if total else 0.0
 
+                people_txt = "" if people_count is None else f"Personnes: {people_count}  |  "
                 self._draw_label(
                     out,
-                    f"Personnes: {people_count}  |  Occupees: {occupied}/{total}  |  {self.fps:.1f} FPS",
+                    f"{people_txt}Occupees: {occupied}/{total}  |  {self.fps:.1f} FPS",
                     (12, 28),
                     (0, 235, 255),
                     0.62,
@@ -538,7 +567,7 @@ class Vision:
                     self.raw_frame = frame.copy()
                     self.frame = out
                     self.stats = {
-                        "people": int(people_count),
+                        "people": people_count,
                         "unique_people": len(self.unique_ids),
                         "occupied_tables": int(occupied),
                         "free_tables": int(free_tables),

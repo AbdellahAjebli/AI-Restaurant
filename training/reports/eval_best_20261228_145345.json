@@ -1,0 +1,15 @@
+{
+  "timestamp": "2026-12-28T14:53:43",
+  "model": "best.pt",
+  "device": "cpu",
+  "torch_cuda": false,
+  "video_benchmark": {
+    "video": "bench.mp4",
+    "frames_tested": 60,
+    "imgsz": 480,
+    "device": "cpu",
+    "avg_latency_ms": 24.33,
+    "avg_fps": 41.11,
+    "avg_detections_per_frame": 1.15
+  }
+}
