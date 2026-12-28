@@ -56,6 +56,7 @@ class SettingsPayload(BaseModel):
     anchor: str | None = None
     min_presence_seconds: float | None = None
     exit_grace_seconds: float | None = None
+    lost_table_seconds: float | None = None
     heatmap_alpha: float | None = None
     heatmap_blur: int | None = None
 

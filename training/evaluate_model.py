@@ -64,21 +64,22 @@ def evaluate_dataset(model: YOLO, data_yaml: Path, split: str, imgsz: int, devic
     metrics = model.val(data=str(data_yaml), split=split, imgsz=imgsz, device=device, plots=True)
     per_class = {}
     names = model.names or {}
-    for idx, ap50 in enumerate(metrics.box.ap50.tolist() if metrics.box.ap50 is not None else []):
-        cls_name = names.get(idx, str(idx))
-        per_class[cls_name] = {
-            "mAP50": round(float(ap50), 4),
-            "mAP50_95": round(float(metrics.box.ap[idx]), 4),
+    # ap_class_index : une classe absente du split n'a pas de ligne dans ap50.
+    for row, cls_id in enumerate(metrics.box.ap_class_index.tolist()):
+        per_class[names.get(cls_id, str(cls_id))] = {
+            "precision": round(float(metrics.box.p[row]), 4),
+            "recall": round(float(metrics.box.r[row]), 4),
+            "mAP50": round(float(metrics.box.ap50[row]), 4),
+            "mAP50_95": round(float(metrics.box.ap[row]), 4),
         }
     return {
-        "data_yaml": str(data_yaml),
+        "data_yaml": data_yaml.name,
         "split": split,
         "mAP50": round(float(metrics.box.map50), 4),
         "mAP50_95": round(float(metrics.box.map), 4),
         "precision": round(float(metrics.box.mp), 4),
         "recall": round(float(metrics.box.mr), 4),
         "per_class": per_class,
-        "save_dir": str(metrics.save_dir),
     }
 
 

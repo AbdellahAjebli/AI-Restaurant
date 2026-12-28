@@ -35,3 +35,6 @@ Desktop.ini
 # Garder les dossiers vides
 !data/.gitkeep
 !models/.gitkeep
+
+# Modèle final livré avec le projet (5 Mo)
+!models/best.pt
