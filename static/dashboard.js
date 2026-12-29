@@ -17,16 +17,24 @@ const formatDuration = sec => {
 
 const plural = (n, one, many = `${one}s`) => `${n} ${n > 1 ? many : one}`;
 
-let savedTables = [];
 let editorTables = [];
 let draftPoints = [];
 let editorImg = null;
 
+
+const clock = sec => {
+  const s = Math.max(0, Math.floor(sec || 0));
+  const parts = [Math.floor(s / 60) % 60, s % 60];
+  if (s >= 3600) parts.unshift(Math.floor(s / 3600));
+  return parts.map(n => String(n).padStart(2, "0")).join(":");
+};
+
+/* ---------- Source ---------- */
 function sourceField() {
   const t = el("source").value;
   const v = el("value");
-  el("videoSelectLabel").hidden = t !== "video";
-  el("valueLabel").hidden = t === "video";
+  el("videoSelect").hidden = t !== "video";
+  v.hidden = t === "video";
   if (t === "video") return;
   el("valueName").textContent = t === "webcam" ? "Numéro de la webcam" : "Adresse du flux";
   v.value = t === "webcam" ? "0" : "";
@@ -42,7 +50,7 @@ async function loadVideos(selectPath = "") {
     const sel = el("videoSelect");
     const prev = selectPath || sel.value;
     sel.innerHTML = (d.videos || []).map(p => `<option value="${esc(p)}">${esc(p.replace("data/", ""))}</option>`).join("")
-      || '<option value="">Aucune vidéo importée</option>';
+      || '<option value="">Aucun fichier importé</option>';
     if (prev && [...sel.options].some(o => o.value === prev)) {
       sel.value = prev;
     }
@@ -61,14 +69,13 @@ async function loadModels() {
   }
 }
 
-el("uploadInput").addEventListener("change", async evt => {
-  const file = evt.target.files?.[0];
+async function importFile(file) {
   if (!file) return;
-  el("message").textContent = `Import de ${file.name} en cours…`;
+  say(`Import de ${file.name} en cours…`);
   try {
     const r = await fetch("/api/upload", {
       method: "POST",
-      headers: { "X-Filename": file.name },
+      headers: { "X-Filename": encodeURIComponent(file.name) },
       body: file,
     });
     const d = await r.json();
@@ -76,14 +83,22 @@ el("uploadInput").addEventListener("change", async evt => {
     await loadVideos(d.path);
     el("source").value = "video";
     sourceField();
-    el("message").textContent = `${file.name} est importée (${(d.size / 1048576).toFixed(1)} Mo). Tu peux lancer l'analyse.`;
+    await start();
   } catch (e) {
-    el("message").textContent = `Erreur : ${e.message}`;
-  } finally {
-    evt.target.value = "";
+    say(`Erreur : ${e.message}`);
   }
+}
+
+el("uploadInput").addEventListener("change", async evt => {
+  await importFile(evt.target.files?.[0]);
+  evt.target.value = "";
 });
 
+function say(text) {
+  el("message").textContent = text;
+}
+
+/* ---------- Live view ---------- */
 let view = "video";
 let streaming = "";
 
@@ -95,29 +110,78 @@ function setFeed(on) {
   const img = el("feed");
   img.hidden = !on;
   if (on) {
-    img.alt = view === "video" ? "Flux vidéo analysé" : "Carte des zones de passage";
+    img.alt = view === "video" ? "Image de la caméra" : "Carte des zones de passage";
     img.src = `${view === "video" ? "/video_feed" : "/heatmap"}?t=${Date.now()}`;
   } else {
     img.removeAttribute("src");
   }
 }
 
-function showMessage(text) {
-  el("videoMessage").textContent = text;
-  el("videoMessage").hidden = !text;
+let shapedFor = null;
+
+// Le cadre prend les proportions de l'image, pour que les tables tombent juste.
+async function shapeScreen(key) {
+  if (shapedFor === key) return;
+  shapedFor = key;
+  const img = new Image();
+  img.onload = () => el("screen").style.setProperty("--ratio", img.naturalWidth / img.naturalHeight);
+  img.onerror = () => { shapedFor = null; };
+  img.src = `/api/frame?t=${Date.now()}`;
+}
+
+function tag(t, x, y, k, small) {
+  const n = esc(t.name);
+  if (t.state !== "occupied") {
+    const color = t.state === "dirty" ? "#ffb224" : "#25d08a";
+    const short = n.replace(/^Table (\d+)$/, "T$1");
+    const word = t.state === "dirty" ? "À NETTOYER" : "LIBRE";
+    const text = small ? short : `${short}  ${word}`;
+    const w = (text.length * 7.6 + 30) * k, h = 24 * k;
+    return `<g transform="translate(${x} ${y})"><rect x="${-w / 2}" y="${-h / 2}" width="${w}" height="${h}" rx="${h / 2}" class="tag"/>
+      <circle cx="${-w / 2 + 13 * k}" r="${4 * k}" fill="${color}"/>
+      <text x="${8 * k}" y="${4.5 * k}" font-size="${13 * k}" xml:space="preserve">${text}</text></g>`;
+  }
+  const guests = t.people == null ? "Occupée" : plural(t.people, "client");
+  const w = Math.max(guests.length * 9 + 20, n.length * 7 + 20, 78) * k, h = 60 * k;
+  return `<g transform="translate(${x} ${y})"><rect x="${-w / 2}" y="${-h / 2}" width="${w}" height="${h}" rx="${7 * k}" class="tag"/>
+    <rect x="${-w / 2 + 9 * k}" y="${-h / 2 + 5 * k}" width="${w - 18 * k}" height="${2.5 * k}" rx="${1.2 * k}" fill="#ff5b45"/>
+    <text y="${-9 * k}" font-size="${11 * k}" class="soft">${n.toUpperCase()}</text>
+    <text y="${7 * k}" font-size="${15 * k}" class="strong">${guests}</text>
+    <text y="${23 * k}" font-size="${12.5 * k}" class="time">${clock(t.duration_seconds)}</text></g>`;
+}
+
+let live = { tables: [], drawn: false };
+
+function drawTables() {
+  const svg = el("overlay");
+  const W = svg.clientWidth, H = svg.clientHeight;
+  if (!W || !live.drawn) return;
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  const base = Math.max(0.62, Math.min(1.5, W / 1050));
+  const shapes = [], tags = [];
+  // Les tables du fond d'abord : les étiquettes proches passent devant.
+  [...live.tables].sort((a, b) => a.box[3] - b.box[3]).forEach(t => {
+    const pts = (t.polygon || [[t.box[0], t.box[1]], [t.box[2], t.box[1]], [t.box[2], t.box[3]], [t.box[0], t.box[3]]]).map(([x, y]) => [x * W, y * H]);
+    shapes.push(`<polygon points="${pts.map(p => p.map(v => v.toFixed(1)).join()).join(" ")}" data-s="${esc(t.state)}" stroke-width="${2.4 * base}"/>`);
+    const width = (t.box[2] - t.box[0]) * W;
+    const k = base * Math.max(0.72, Math.min(1, width / (95 * base)));
+    const x = pts.reduce((s, p) => s + p[0], 0) / pts.length, y = pts.reduce((s, p) => s + p[1], 0) / pts.length;
+    const half = 50 * k;
+    tags.push(tag(t, Math.max(half, Math.min(W - half, x)), Math.max(30 * k, Math.min(H - 32 * k, y)), k, width < 120 * base));
+  });
+  svg.innerHTML = shapes.join("") + tags.join("");
 }
 
 async function start() {
   const kind = el("source").value;
   const val = kind === "video" ? el("videoSelect").value : el("value").value;
   if (kind === "video" && !val) {
-    el("message").textContent = "Importe d'abord une vidéo, ou choisis la webcam.";
+    say("Importe d'abord une vidéo ou une photo, ou choisis la webcam.");
     return;
   }
   el("startBtn").disabled = true;
-  el("message").textContent = "Démarrage…";
+  say("Démarrage…");
   setFeed(false);
-  showMessage("Connexion à la source et chargement du modèle…");
   try {
     const r = await fetch("/api/source", {
       method: "POST",
@@ -126,11 +190,12 @@ async function start() {
     });
     const d = await r.json();
     if (!r.ok) throw Error(d.detail || "Impossible de démarrer.");
-    el("message").textContent = "";
+    say("");
+    shapedFor = null;
+    editorImg = null;
     refresh();
   } catch (e) {
-    el("message").textContent = "Erreur : " + e.message;
-    showMessage(e.message);
+    say("Erreur : " + e.message);
   } finally {
     el("startBtn").disabled = false;
   }
@@ -140,10 +205,20 @@ async function stop() {
   try {
     const r = await fetch("/api/stop", { method: "POST" });
     if (!r.ok) throw Error("Impossible d'arrêter l'analyse.");
-    el("message").textContent = "Analyse arrêtée, les visites sont enregistrées.";
+    say("Analyse arrêtée, les visites sont enregistrées.");
     refresh();
   } catch (e) {
-    el("message").textContent = "Erreur : " + e.message;
+    say("Erreur : " + e.message);
+  }
+}
+
+async function findAgain() {
+  try {
+    const r = await fetch("/api/tables/detect", { method: "POST" });
+    if (!r.ok) throw Error((await r.json()).detail);
+    refresh();
+  } catch (e) {
+    say("Erreur : " + e.message);
   }
 }
 
@@ -164,12 +239,12 @@ function renderChart() {
   const pts = timeline.map((p, i) => `${x(i).toFixed(1)},${y(p.rate).toFixed(1)}`).join(" ");
   const last = timeline.length - 1;
   svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
-  svg.innerHTML = [0, 50, 100].map(v => `<path d="M${L} ${y(v)}H${W - R}" stroke="#e3b3a8"/><text x="0" y="${y(v) + 5}" fill="#7a4450">${v} %</text>`).join("")
-    + `<polygon points="${L},${y(0)} ${pts} ${W - R},${y(0)}" fill="#c92f1c" opacity=".16"/>
-    <polyline points="${pts}" fill="none" stroke="#c92f1c" stroke-width="2.5" stroke-linejoin="round"/>
-    <path id="cross" stroke="#470b1b" d=""/>
-    <circle id="dot" cx="${x(last)}" cy="${y(timeline[last].rate)}" r="5" fill="#c92f1c" stroke="#f9d9d1" stroke-width="2"/>
-    <text x="${L}" y="${H - 6}" fill="#7a4450">${esc(timeline[0].t)}</text><text x="${W - R}" y="${H - 6}" text-anchor="end" fill="#7a4450">${esc(timeline[last].t)}</text>`;
+  svg.innerHTML = [0, 50, 100].map(v => `<path d="M${L} ${y(v)}H${W - R}" stroke="#2b3236"/><text x="0" y="${y(v) + 5}" fill="#9aa5ab">${v} %</text>`).join("")
+    + `<polygon points="${L},${y(0)} ${pts} ${W - R},${y(0)}" fill="#ff5b45" opacity=".16"/>
+    <polyline points="${pts}" fill="none" stroke="#ff5b45" stroke-width="2.5" stroke-linejoin="round"/>
+    <path id="cross" stroke="#dfe5e8" d=""/>
+    <circle id="dot" cx="${x(last)}" cy="${y(timeline[last].rate)}" r="5" fill="#ff5b45" stroke="#171b1e" stroke-width="2"/>
+    <text x="${L}" y="${H - 6}" fill="#9aa5ab">${esc(timeline[0].t)}</text><text x="${W - R}" y="${H - 6}" text-anchor="end" fill="#9aa5ab">${esc(timeline[last].t)}</text>`;
   svg.onpointermove = evt => {
     const i = Math.max(0, Math.min(last, Math.round(((evt.offsetX - L) / (W - L - R)) * last)));
     const tip = el("tip");
@@ -183,9 +258,8 @@ function renderChart() {
   svg.onpointerleave = renderChart;
 }
 
-const tableName = id => (names[id] || id).replace(/^AUTO-(\d+)$/, "Table auto $1");
-let names = {};
-let room = { tables: [], idle: true };
+const names = {};
+const tableName = id => (names[id] || id).replace(/^AUTO-(\d+)$/, "Table auto $1").replace(/^T(\d+)$/, (_, n) => `Table ${n.padStart(2, "0")}`);
 
 function renderSummary(byTable) {
   const box = el("tableSummary");
@@ -199,48 +273,13 @@ function renderSummary(byTable) {
     <i style="width:${((r.total_duration || 0) / max) * 100}%"></i></div>`).join("");
 }
 
-function renderHeadline(s) {
-  const total = s.total_tables || 0, busy = s.occupied_tables || 0, dirty = s.dirty_tables || 0;
-  let title = "La salle est prête", sub = "Choisis une source, puis lance l'analyse.";
-  if (s.error) {
-    title = "La salle est hors ligne";
-    sub = s.error;
-  } else if (s.running && !s.frame_ready) {
-    title = "Ouverture de la salle";
-    sub = "Le modèle se charge, la première image arrive.";
-  } else if (s.running && !total) {
-    title = "Aucune table en vue";
-    sub = "Vérifie le cadrage de la caméra ou dessine les zones des tables.";
-  } else if (s.running) {
-    title = busy === total ? "La salle est complète"
-      : busy ? `${plural(busy, "table occupée", "tables occupées")} sur ${total}` : "Toutes les tables attendent";
-    const pending = s.tables.filter(t => t.state === "pending").length;
-    const free = total - busy - dirty - pending;
-    sub = [
-      free && plural(free, "table libre", "tables libres"),
-      pending && `${pending} en cours d'installation`,
-      dirty && `${dirty} à nettoyer`,
-    ].filter(Boolean).join(", ") || "Plus aucune table libre";
-    sub += ".";
-  }
-  // On n'écrit que si le texte change, pour ne pas perturber les lecteurs d'écran.
-  if (el("headline").textContent !== title) el("headline").textContent = title;
-  if (el("subline").textContent !== sub) el("subline").textContent = sub;
-}
+const STATES = { free: "Libre", occupied: "Occupée", pending: "Installation", dirty: "À nettoyer" };
 
-function renderTickets(tables, idle, byTable) {
-  const past = Object.fromEntries(byTable.map(r => [r.table_id, r]));
-  el("tickets").innerHTML = tables.length ? tables.map(t => {
-    const state = idle ? "idle" : t.state;
-    const rows = [];
-    if (state === "occupied") rows.push(["Depuis", formatDuration(t.duration_seconds)]);
-    if (!idle && t.people != null) rows.push(["À table", plural(t.people, "personne")]);
-    rows.push(["Visites", past[t.id]?.visits || 0]);
-    if (past[t.id]?.avg_duration) rows.push(["Durée moyenne", formatDuration(past[t.id].avg_duration)]);
-    return `<li class="ticket" data-s="${esc(state)}"><b>${esc(t.name)}</b>
-      <span class="state">${idle ? "En attente" : RoomPlan.LABELS[state] || "Libre"}</span>
-      ${rows.map(([k, v]) => `<p><span>${k}</span><span>${esc(v)}</span></p>`).join("")}</li>`;
-  }).join("") : `<li class="none">${idle ? "Les tables s'afficheront ici pendant l'analyse." : "Aucune table détectée pour l'instant."}</li>`;
+function renderList(tables, running) {
+  el("tableList").innerHTML = tables.map(t => `<li data-s="${esc(t.state)}"><b>${esc(t.name)}</b>
+    <span>${t.state === "occupied" ? `${t.people == null ? "Occupée" : plural(t.people, "client")}${t.seats ? ` sur ${plural(t.seats, "place")}` : ""}` : `${STATES[t.state] || "Libre"}${t.seats ? `, ${plural(t.seats, "place")}` : ""}`}</span>
+    <time>${t.state === "occupied" ? clock(t.duration_seconds) : ""}</time></li>`).join("")
+    || `<li class="none">${running ? "Aucune table repérée sur cette image. Ajoute-la dans « Corriger les tables à la main »." : "Elles s'afficheront ici dès que la salle sera analysée."}</li>`;
 }
 
 const when = iso => {
@@ -254,45 +293,55 @@ async function refresh() {
   if (refreshing) return;
   refreshing = true;
   try {
-    const [s, h] = await Promise.all(["/api/stats", "/api/history"].map(async u => (await fetch(u)).json()));
-    const byTable = h.by_table || [];
-    const live = s.running && s.frame_ready;
+    const s = await (await fetch("/api/stats")).json();
+    const on = s.running && s.frame_ready;
+    const searching = Boolean(s.search);
+    const tables = on && !searching ? s.tables || [] : [];
+    const auto = s.model_mode === "auto";
+    tables.forEach(t => { names[t.id] = t.name; });
 
-    el("status").textContent = s.running ? "En service" : "Hors service";
+    el("status").textContent = !s.running ? "Hors service" : searching ? "Recherche des tables" : "En direct";
     el("status").dataset.on = s.running;
     el("stopBtn").hidden = !s.running;
-    el("startBtn").textContent = s.running ? "Relancer" : "Lancer l'analyse";
-    renderHeadline(s);
+    el("startBtn").textContent = s.running ? "Relancer" : "Lancer";
 
-    setFeed(live);
-    showMessage(live ? "" : s.error || (s.running ? "Chargement de la première image…" : "L'image de la caméra s'affichera ici."));
+    setFeed(on);
+    if (on) shapeScreen(s.source);
+    el("drop").hidden = s.running;
+    if (!s.running && s.error) say(s.error);
+    el("search").hidden = !s.running || (on && !searching);
+    if (searching) {
+      el("searchText").textContent = `Recherche des tables, image ${Math.min(s.search[0] + 1, s.search[1])} sur ${s.search[1]}`;
+      el("searchBar").style.width = `${(s.search[0] / s.search[1]) * 100}%`;
+    } else {
+      el("searchText").textContent = "Ouverture de la source…";
+      el("searchBar").style.width = "0";
+    }
 
-    el("rate").textContent = live ? `${Math.round(s.occupancy_rate || 0)} %` : "—";
-    el("people").textContent = live && s.people != null ? s.people : "—";
-    el("visits").textContent = h.daily?.visits || 0;
-    el("avg").textContent = formatDuration(h.daily?.avg_duration);
-    el("total").textContent = formatDuration(h.daily?.total_duration);
-    el("tech").textContent = live
-      ? `${Number(s.fps || 0).toFixed(1).replace(".", ",")} images par seconde, ${s.device === "cpu" ? "processeur" : "carte graphique"}. ${s.people == null ? "Ce mode lit l'état des tables, sans compter les clients." : `${plural(s.unique_people || 0, "client différent", "clients différents")} depuis le début.`}${s.staff == null ? "" : ` ${plural(s.staff, "serveur visible", "serveurs visibles")}.`}`
+    // Les deux autres modes dessinent eux-mêmes leurs zones dans l'image.
+    live = { tables, drawn: auto && view === "video" };
+    el("overlay").toggleAttribute("hidden", !(on && live.drawn && tables.length));
+    drawTables();
+    const ready = on && !searching;
+    ["panel", "legend"].forEach(id => { el(id).hidden = !(ready && auto && view === "video"); });
+    el("tools").hidden = !ready;
+    el("againBtn").hidden = !auto;
+
+    const guests = s.seated ?? 0;
+    const fill = s.seats ? Math.round((guests / s.seats) * 100) : 0;
+    el("pTables").textContent = `${s.occupied_tables || 0}/${s.total_tables || 0}`;
+    el("pGuests").textContent = `${guests}/${s.seats || 0}`;
+    el("pRate").textContent = `${fill} %`;
+    el("pBar").style.width = `${Math.min(100, fill)}%`;
+
+    renderList(tables, ready);
+    el("tech").textContent = ready
+      ? [s.people != null && `${plural(s.people, "client visible", "clients visibles")}`,
+         s.staff != null && `${plural(s.staff, "serveur", "serveurs")}`,
+         `${Number(s.fps || 0).toFixed(0)} analyses par seconde`].filter(Boolean).join(", ") + "."
       : "";
-
-    // À l'arrêt, le plan montre les tables dessinées dans l'éditeur.
-    const idle = !live;
-    const tables = idle ? savedTables.map(t => {
-      const xs = t.polygon.map(p => p[0]), ys = t.polygon.map(p => p[1]);
-      return { id: t.id, name: t.name, box: [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)] };
-    }) : s.tables || [];
-    [...savedTables, ...tables].forEach(t => { names[t.id] = t.name; });
-    room = { tables, idle };
-    RoomPlan.draw(el("plan"), tables, idle);
-    renderTickets(tables, idle, byTable);
-
     timeline = s.timeline || [];
     if (el("tip").hidden) renderChart();
-    renderSummary(byTable);
-    el("history").innerHTML = h.items?.length
-      ? h.items.map(x => `<tr><td>${esc(tableName(x.table_id))}</td><td>${when(x.started_at)}</td><td>${x.ended_at ? when(x.ended_at) : "À table"}</td><td>${x.duration_seconds == null ? "—" : formatDuration(x.duration_seconds)}</td></tr>`).join("")
-      : '<tr><td colspan="4">Aucune visite enregistrée pour le moment.</td></tr>';
   } catch (e) {
     console.log(e);
     el("status").textContent = "Serveur injoignable";
@@ -302,16 +351,31 @@ async function refresh() {
   }
 }
 
+async function refreshHistory() {
+  try {
+    const h = await (await fetch("/api/history")).json();
+    el("visits").textContent = h.daily?.visits || 0;
+    el("avg").textContent = formatDuration(h.daily?.avg_duration);
+    el("total").textContent = formatDuration(h.daily?.total_duration);
+    renderSummary(h.by_table || []);
+    el("history").innerHTML = h.items?.length
+      ? h.items.map(x => `<tr><td>${esc(tableName(x.table_id))}</td><td>${when(x.started_at)}</td><td>${x.ended_at ? when(x.ended_at) : "À table"}</td><td>${x.duration_seconds == null ? "—" : formatDuration(x.duration_seconds)}</td></tr>`).join("")
+      : '<tr><td colspan="4">Aucune visite enregistrée pour le moment.</td></tr>';
+  } catch (e) {
+    console.log(e);
+  }
+}
+
 async function clearHistory() {
   if (!confirm("Supprimer tout l'historique des visites ?")) return;
   try {
     const r = await fetch("/api/history", { method: "DELETE" });
     const d = await r.json();
     if (!r.ok) throw Error(d.detail || "Erreur.");
-    el("message").textContent = `${plural(d.deleted, "visite supprimée", "visites supprimées")}.`;
-    refresh();
+    say(`${plural(d.deleted, "visite supprimée", "visites supprimées")}.`);
+    refreshHistory();
   } catch (e) {
-    el("message").textContent = "Erreur : " + e.message;
+    say("Erreur : " + e.message);
   }
 }
 
@@ -319,13 +383,7 @@ async function clearHistory() {
 async function loadConfig() {
   try {
     const cfg = await (await fetch("/api/config")).json();
-    savedTables = cfg.tables || [];
-    editorTables = JSON.parse(JSON.stringify(savedTables));
-    refresh();
-    renderEditorTableList();
-    drawEditor();
-
-    el("cfgMode").value = cfg.model_mode || "persons_zones";
+    el("cfgMode").value = cfg.model_mode || "auto";
     el("cfgModel").value = cfg.model || "yolo11n.pt";
     el("cfgDevice").value = cfg.device || "auto";
     el("cfgConf").value = cfg.confidence ?? 0.35;
@@ -381,6 +439,9 @@ const canvas = el("zoneCanvas");
 const ctx = canvas.getContext("2d");
 
 async function loadEditorFrame() {
+  const cfg = await (await fetch("/api/config")).json();
+  editorTables = cfg.tables || [];
+  renderEditorTableList();
   const video = el("source").value === "video" ? el("videoSelect").value : "";
   el("editorMsg").textContent = "Chargement de l'image…";
   const img = new Image();
@@ -390,7 +451,7 @@ async function loadEditorFrame() {
     canvas.height = img.naturalHeight || 540;
     el("editorEmpty").hidden = true;
     drawEditor();
-    el("editorMsg").textContent = "Image chargée. Clique pour ajouter les sommets d'une table.";
+    el("editorMsg").textContent = "Image chargée. Clique sur les coins d'une table pour l'ajouter.";
   };
   img.onerror = () => {
     el("editorMsg").textContent = "Impossible de charger l'image. Vérifie que la vidéo existe ou lance l'analyse.";
@@ -422,7 +483,7 @@ function drawEditor() {
     const lx = poly[0][0] * W;
     const ly = Math.max(20, poly[0][1] * H - 6);
     ctx.font = `bold ${Math.max(14, Math.round(W / 55))}px Figtree, sans-serif`;
-    ctx.fillStyle = "#470b1b";
+    ctx.fillStyle = "#0b0d0f";
     ctx.fillText(t.name || `Table ${idx + 1}`, lx + 2, ly + 2);
     ctx.fillStyle = "#ffffff";
     ctx.fillText(t.name || `Table ${idx + 1}`, lx, ly);
@@ -434,13 +495,13 @@ function drawEditor() {
       if (i === 0) ctx.moveTo(x * W, y * H);
       else ctx.lineTo(x * W, y * H);
     });
-    ctx.strokeStyle = "#f2b632";
+    ctx.strokeStyle = "#ffb224";
     ctx.lineWidth = Math.max(2, W / 350);
     ctx.stroke();
     draftPoints.forEach(([x, y]) => {
       ctx.beginPath();
       ctx.arc(x * W, y * H, Math.max(5, W / 180), 0, Math.PI * 2);
-      ctx.fillStyle = "#f2b632";
+      ctx.fillStyle = "#ffb224";
       ctx.fill();
     });
   }
@@ -484,12 +545,13 @@ function finishDraftTable() {
     id,
     name: customName || `Table ${id.slice(1)}`,
     polygon: draftPoints.slice(),
+    seats: 4,
   });
   draftPoints = [];
   el("newTableName").value = "";
   renderEditorTableList();
   drawEditor();
-  el("editorMsg").textContent = "Table ajoutée. Clique sur « Enregistrer les zones » pour appliquer.";
+  el("editorMsg").textContent = "Table ajoutée. Clique sur « Appliquer » pour l'enregistrer.";
 }
 
 function removeEditorTable(idx) {
@@ -505,7 +567,7 @@ function renderEditorTableList() {
     return;
   }
   box.innerHTML = editorTables.map((t, i) => `
-    <li><b>${esc(t.name)}</b><button type="button" class="line" data-remove="${i}" aria-label="Retirer ${esc(t.name)}">Retirer</button></li>
+    <li><b>${esc(t.name)}</b><label>Places <input type="number" min="1" max="30" value="${t.seats || 4}" data-seats="${i}"></label><button type="button" class="quiet" data-remove="${i}" aria-label="Retirer ${esc(t.name)}">Retirer</button></li>
   `).join("");
 }
 
@@ -519,12 +581,11 @@ async function saveTables() {
     });
     const d = await r.json();
     if (!r.ok) throw Error(d.detail || "Erreur d'enregistrement.");
-    savedTables = d.tables;
     editorTables = JSON.parse(JSON.stringify(d.tables));
     refresh();
     renderEditorTableList();
     drawEditor();
-    el("editorMsg").textContent = "Zones enregistrées et appliquées.";
+    el("editorMsg").textContent = "Tables mises à jour.";
   } catch (e) {
     el("editorMsg").textContent = "Erreur : " + e.message;
   }
@@ -537,6 +598,7 @@ el("sourceForm").addEventListener("submit", evt => {
 });
 Object.entries({
   stopBtn: stop,
+  againBtn: findAgain,
   clearBtn: clearHistory,
   loadFrameBtn: loadEditorFrame,
   undoBtn: undoEditorPoint,
@@ -544,7 +606,12 @@ Object.entries({
   finishBtn: finishDraftTable,
   saveTablesBtn: saveTables,
   saveSettingsBtn: saveSettings,
-  fullBtn: () => (document.fullscreenElement ? document.exitFullscreen() : el("planBox").requestFullscreen()),
+  heatBtn: () => {
+    view = view === "video" ? "heat" : "video";
+    el("heatBtn").setAttribute("aria-pressed", view === "heat");
+    refresh();
+  },
+  fullBtn: () => (document.fullscreenElement ? document.exitFullscreen() : el("screen").requestFullscreen()),
 }).forEach(([id, action]) => el(id).addEventListener("click", action));
 document.addEventListener("fullscreenchange", () => {
   el("fullBtn").textContent = document.fullscreenElement ? "Quitter" : "Plein écran";
@@ -553,20 +620,29 @@ el("editorTableList").addEventListener("click", evt => {
   const i = evt.target.dataset.remove;
   if (i !== undefined) removeEditorTable(Number(i));
 });
-document.querySelectorAll("[data-view]").forEach(b => b.addEventListener("click", () => {
-  view = b.dataset.view;
-  document.querySelectorAll("[data-view]").forEach(o => o.setAttribute("aria-pressed", o === b));
-  if (streaming) setFeed(true);
-}));
-const resizer = new ResizeObserver(() => {
-  RoomPlan.draw(el("plan"), room.tables, room.idle);
-  renderChart();
+el("editorTableList").addEventListener("input", evt => {
+  const i = evt.target.dataset.seats;
+  if (i !== undefined) editorTables[Number(i)].seats = parseInt(evt.target.value, 10) || 4;
 });
-resizer.observe(el("planBox"));
+el("zones").addEventListener("toggle", () => {
+  if (el("zones").open) loadEditorFrame();
+});
+const screenBox = el("screen");
+["dragover", "dragleave", "drop"].forEach(name => screenBox.addEventListener(name, evt => {
+  evt.preventDefault();
+  screenBox.classList.toggle("over", name === "dragover");
+  if (name === "drop") importFile(evt.dataTransfer.files?.[0]);
+}));
+new ResizeObserver(() => {
+  drawTables();
+  renderChart();
+}).observe(screenBox);
 
 sourceField();
-loadVideos().then(() => el("videoSelect").value && loadEditorFrame());
+loadVideos();
 loadModels();
 loadConfig();
-setInterval(refresh, 1200);
+setInterval(refresh, 600);
+setInterval(refreshHistory, 3000);
 refresh();
+refreshHistory();

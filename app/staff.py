@@ -39,6 +39,8 @@ class _Track:
     table: str | None = None
     table_since: float = 0.0
     visited: set = field(default_factory=set)
+    time_at: dict = field(default_factory=dict)
+    last_seat: float | None = None
 
 
 class StaffFilter:
@@ -73,6 +75,26 @@ class StaffFilter:
             track.table, track.table_since = table_id, now
         elif table_id is not None and now - track.table_since >= self.stop_seconds:
             track.visited.add(table_id)
+
+    def sit(self, track_id: int, table_id: str | None, now: float) -> None:
+        """Additionne le temps passé à chaque table, même si la détection saute un instant."""
+        track = self._track(track_id, now)
+        if table_id is not None and track.last_seat is not None:
+            elapsed = min(1.0, now - track.last_seat)
+            track.time_at[table_id] = track.time_at.get(table_id, 0.0) + elapsed
+        track.last_seat = now
+
+    def is_settled(self, track_id: int | None, sure: float = 0.9) -> bool:
+        """Quelqu'un qui reste à une seule table est un client, même habillé comme un serveur.
+
+        L'apparence trompe dans une salle sombre ou vue de haut. Plus elle est nette,
+        plus il faut de temps pour la contredire.
+        """
+        track = self.tracks.get(track_id)
+        if not track or not track.time_at or len(track.visited) >= self.tables_for_staff:
+            return False
+        look = sum(track.scores) / len(track.scores) if track.scores else 0.0
+        return max(track.time_at.values()) >= (25.0 if look >= sure else 6.0)
 
     def is_staff(self, track_id: int | None) -> bool:
         track = self.tracks.get(track_id)
