@@ -103,18 +103,72 @@ let view = "video";
 let streaming = "";
 
 // Le flux n'est ouvert que pour la vue affichée, et refermé dès que l'analyse s'arrête.
-function setFeed(on) {
-  const wanted = on ? view : "";
+function setFeed(on, auto) {
+  const wanted = !on ? "" : view === "heat" ? "/heatmap" : auto ? "/api/live" : "/video_feed";
   if (wanted === streaming) return;
   streaming = wanted;
   const img = el("feed");
-  img.hidden = !on;
-  if (on) {
+  const live = wanted === "/api/live";
+  el("picture").hidden = !live;
+  img.hidden = !wanted || live;
+  pictures?.abort();
+  pictures = null;
+  outlines = {};
+  if (live) watchPictures();
+  if (wanted && !live) {
     img.alt = view === "video" ? "Image de la caméra" : "Carte des zones de passage";
-    img.src = `${view === "video" ? "/video_feed" : "/heatmap"}?t=${Date.now()}`;
+    img.src = `${wanted}?t=${Date.now()}`;
   } else {
     img.removeAttribute("src");
   }
+}
+
+let pictures = null;
+let outlines = {};
+
+// Chaque image arrive avec la place de ses tables : elles restent collées même si la caméra bouge.
+async function watchPictures() {
+  const mine = pictures = new AbortController();
+  const canvas = el("picture"), ctx = canvas.getContext("2d");
+  try {
+    const reader = (await fetch("/api/live", { signal: mine.signal })).body.getReader();
+    let chunks = [], size = 0;
+    const take = async n => {
+      while (size < n) {
+        const { done, value } = await reader.read();
+        if (done) throw Error("fin");
+        chunks.push(value);
+        size += value.length;
+      }
+      const all = new Uint8Array(size);
+      let at = 0;
+      for (const c of chunks) { all.set(c, at); at += c.length; }
+      chunks = [all.subarray(n)];
+      size -= n;
+      return all.subarray(0, n);
+    };
+    const part = async () => {
+      const head = await take(4);
+      return take(new DataView(head.buffer, head.byteOffset, 4).getUint32(0));
+    };
+    while (pictures === mine) {
+      const info = JSON.parse(new TextDecoder().decode(await part()));
+      const bitmap = await createImageBitmap(new Blob([await part()], { type: "image/jpeg" }));
+      if (pictures !== mine) break;
+      if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
+        canvas.width = bitmap.width;
+        canvas.height = bitmap.height;
+      }
+      ctx.drawImage(bitmap, 0, 0);
+      bitmap.close();
+      const moved = JSON.stringify(info) !== JSON.stringify(outlines);
+      outlines = info;
+      if (moved) drawTables();
+    }
+  } catch (e) {
+    if (e.name !== "AbortError") console.log(e.message);
+  }
+  if (pictures === mine) { pictures = null; streaming = ""; }  // refresh() rouvrira le flux
 }
 
 let shapedFor = null;
@@ -160,7 +214,10 @@ function drawTables() {
   const base = Math.max(0.62, Math.min(1.5, W / 1050));
   const shapes = [], tags = [];
   // Les tables du fond d'abord : les étiquettes proches passent devant.
-  [...live.tables].sort((a, b) => a.box[3] - b.box[3]).forEach(t => {
+  live.tables.filter(t => outlines[t.id]).map(t => {
+    const xs = outlines[t.id].map(p => p[0]), ys = outlines[t.id].map(p => p[1]);
+    return { ...t, polygon: outlines[t.id], box: [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)] };
+  }).sort((a, b) => a.box[3] - b.box[3]).forEach(t => {
     const pts = (t.polygon || [[t.box[0], t.box[1]], [t.box[2], t.box[1]], [t.box[2], t.box[3]], [t.box[0], t.box[3]]]).map(([x, y]) => [x * W, y * H]);
     shapes.push(`<polygon points="${pts.map(p => p.map(v => v.toFixed(1)).join()).join(" ")}" data-s="${esc(t.state)}" stroke-width="${2.4 * base}"/>`);
     const width = (t.box[2] - t.box[0]) * W;
@@ -275,11 +332,11 @@ function renderSummary(byTable) {
 
 const STATES = { free: "Libre", occupied: "Occupée", pending: "Installation", dirty: "À nettoyer" };
 
-function renderList(tables, running) {
+function renderList(tables, running, exploring) {
   el("tableList").innerHTML = tables.map(t => `<li data-s="${esc(t.state)}"><b>${esc(t.name)}</b>
     <span>${t.state === "occupied" ? `${t.people == null ? "Occupée" : plural(t.people, "client")}${t.seats ? ` sur ${plural(t.seats, "place")}` : ""}` : `${STATES[t.state] || "Libre"}${t.seats ? `, ${plural(t.seats, "place")}` : ""}`}</span>
     <time>${t.state === "occupied" ? clock(t.duration_seconds) : ""}</time></li>`).join("")
-    || `<li class="none">${running ? "Aucune table repérée sur cette image. Ajoute-la dans « Corriger les tables à la main »." : "Elles s'afficheront ici dès que la salle sera analysée."}</li>`;
+    || `<li class="none">${exploring && running ? "Nouveau plan, recherche des tables…" : running ? "Aucune table repérée sur cette image. Ajoute-la dans « Corriger les tables à la main »." : "Elles s'afficheront ici dès que la salle sera analysée."}</li>`;
 }
 
 const when = iso => {
@@ -305,13 +362,13 @@ async function refresh() {
     el("stopBtn").hidden = !s.running;
     el("startBtn").textContent = s.running ? "Relancer" : "Lancer";
 
-    setFeed(on);
+    setFeed(on, auto);
     if (on) shapeScreen(s.source);
     el("drop").hidden = s.running;
     if (!s.running && s.error) say(s.error);
     el("search").hidden = !s.running || (on && !searching);
     if (searching) {
-      el("searchText").textContent = `Recherche des tables, image ${Math.min(s.search[0] + 1, s.search[1])} sur ${s.search[1]}`;
+      el("searchText").textContent = s.search[1] === 100 ? `Première lecture de la vidéo, ${s.search[0]} %` : `Recherche des tables, image ${Math.min(s.search[0] + 1, s.search[1])} sur ${s.search[1]}`;
       el("searchBar").style.width = `${(s.search[0] / s.search[1]) * 100}%`;
     } else {
       el("searchText").textContent = "Ouverture de la source…";
@@ -334,7 +391,7 @@ async function refresh() {
     el("pRate").textContent = `${fill} %`;
     el("pBar").style.width = `${Math.min(100, fill)}%`;
 
-    renderList(tables, ready);
+    renderList(tables, ready, s.exploring);
     el("tech").textContent = ready
       ? [s.people != null && `${plural(s.people, "client visible", "clients visibles")}`,
          s.staff != null && `${plural(s.staff, "serveur", "serveurs")}`,

@@ -1,6 +1,8 @@
 from contextlib import asynccontextmanager
+import json
 from pathlib import Path
 import re
+import struct
 import time
 from typing import List
 from urllib.parse import unquote
@@ -231,6 +233,27 @@ def stream(heat=False):
         media_type="multipart/x-mixed-replace; boundary=frame",
         headers={"Cache-Control": "no-store"},
     )
+
+
+@app.get("/api/live")
+def live():
+    """Images avec la place exacte des tables sur chacune, pour qu'elles ne soient jamais décalées.
+
+    Chaque envoi : taille du JSON, JSON, taille du JPEG, JPEG (tailles sur 4 octets, gros-boutistes).
+    """
+
+    def gen():
+        last = -1
+        while vision.running:
+            number, image, outlines = vision.live_frame(last)
+            if image is None:
+                time.sleep(0.01)
+                continue
+            last = number
+            info = json.dumps(outlines).encode()
+            yield struct.pack(">I", len(info)) + info + struct.pack(">I", len(image)) + image
+
+    return StreamingResponse(gen(), media_type="application/octet-stream", headers={"Cache-Control": "no-store"})
 
 
 @app.get("/video_feed")

@@ -12,7 +12,10 @@ from ultralytics import YOLO
 
 from app import database
 from app.autotables import TableFinder
-from app.seating import GuestCounter, table_of
+from app.camera import looks_alike, register, shift, small_gray, warp
+from app.rooms import Rooms
+from app.scout import make_plan
+from app.seating import GuestCounter, Stillness, table_of
 from app.staff import STAFF_LABEL, StaffFilter, only_staff_at, person_crop
 from app.table_tracker import TableRegistry
 
@@ -51,7 +54,9 @@ AUTO_PEOPLE_MODELS = ("yolo26s.pt", "yolo11s.pt")
 AUTO_PEOPLE_SIZE = 960
 AUTO_PEOPLE_CONF = 0.3
 AUTO_LOOKS = 5
+AUTO_LOOK_EVERY = 1.0  # secondes entre deux regards quand la caméra bouge ou que le plan est nouveau
 AUTO_EXIT_GRACE = 6.0
+AUTO_STAFF_LOOK = 0.8
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 
 
@@ -141,8 +146,14 @@ class Vision:
         self.person_model = None
         self.finder = TableFinder()
         self.auto_people = None
-        self.auto_tables = []
+        self.rooms = Rooms()
         self.guests = GuestCounter()
+        self.still = Stillness()
+        self.replay = False
+        self.plan = None  # tables de chaque image, connues d'avance pour une vidéo courte
+        self.position = 0
+        self.frame_number = 0
+        self.outlines = {}
         self.search_wanted = False
         self.search_step = None
         self.last_analysis = 0.0
@@ -173,8 +184,17 @@ class Vision:
         with self.lock:
             cfg = json.loads(json.dumps(self.cfg))
             if cfg["model_mode"] == "auto":
-                cfg["tables"] = json.loads(json.dumps(self.auto_tables))
+                cfg["tables"] = [
+                    {"id": t.id, "name": t.name, "polygon": polygon, "seats": t.seats}
+                    for t, polygon in self._placed_tables()
+                ]
             return cfg
+
+    def _placed_tables(self):
+        """Tables visibles sur l'image courante, avec leur contour."""
+        if self.plan is not None:
+            return self.plan.tables[self.plan.index(self.position)]
+        return self.rooms.visible()
 
     def find_tables_again(self):
         """Relance la recherche automatique des tables sur la source en cours."""
@@ -201,14 +221,17 @@ class Vision:
             valid_ids = {t["id"] for t in cleaned}
             for tid in list(self.sessions.keys()):
                 if tid not in valid_ids:
-                    database.finish(self.sessions.pop(tid), self.started.pop(tid, ""))
+                    self._finish(tid)
                     self.session_started_ts.pop(tid, None)
                     self.states.pop(tid, None)
                     self.last_seen.pop(tid, None)
                     self.pending_since.pop(tid, None)
             if self.cfg["model_mode"] == "auto":
                 # Correction valable pour la salle affichée, jamais pour la vidéo suivante.
-                self.auto_tables = cleaned
+                if self.plan is not None:
+                    self.plan.correct(self.position, Rooms.edited(cleaned))
+                elif self.rooms.current is not None:
+                    self.rooms.correct(cleaned)
             else:
                 self.cfg["tables"] = cleaned
                 self._save_config()
@@ -255,12 +278,23 @@ class Vision:
             self._save_config()
             return self.get_config()
 
+    def _finish(self, tid):
+        sid, stamp = self.sessions.pop(tid), self.started.pop(tid, "")
+        if sid is not None:
+            database.finish(sid, stamp)
+
+    def _start_replay(self):
+        """La vidéo recommence : les durées affichées continuent, sans enregistrer deux fois les visites."""
+        with self.lock:
+            self.replay = True
+            for tid in list(self.sessions):
+                self._finish(tid)
+                self.sessions[tid] = None
+
     def _close_all_sessions(self):
         with self.lock:
             for tid in list(self.sessions.keys()):
-                sid = self.sessions.pop(tid)
-                stamp = self.started.pop(tid, "")
-                database.finish(sid, stamp)
+                self._finish(tid)
             self.session_started_ts.clear()
             self.last_seen.clear()
             self.pending_since.clear()
@@ -319,6 +353,9 @@ class Vision:
         crops = [person_crop(frame, box) for box, _ in todo]
         results = self.staff_model.predict(crops, imgsz=224, device=device, verbose=False)
         threshold = float(cfg.get("staff_threshold", DEFAULT_CONFIG["staff_threshold"]))
+        if cfg.get("model_mode") == "auto":
+            # Ceux qui circulent sont déjà écartés : ici il faut une tenue vraiment nette.
+            threshold = max(threshold, AUTO_STAFF_LOOK)
         for (_, tid), result in zip(todo, results):
             index = next(i for i, name in result.names.items() if name == STAFF_LABEL)
             self.staff_filter.add_score(tid, float(result.probs.data[index]), threshold, now)
@@ -338,8 +375,12 @@ class Vision:
             self.last_value = value
             self.registry = TableRegistry()
             self.staff_filter = StaffFilter()
-            self.auto_tables = []
+            self.rooms = Rooms()
             self.guests = GuestCounter()
+            self.still = Stillness()
+            self.replay = False
+            self.plan = None
+            self.outlines = {}
             self.search_wanted = True
             self.stats = {**self.stats, "tables": [], "total_tables": 0, "occupied_tables": 0, "free_tables": 0}
         self._reset_tracker()
@@ -420,7 +461,7 @@ class Vision:
             if not old:
                 start_pending = self.pending_since.setdefault(tid, now)
                 if now - start_pending >= min_presence:
-                    sid, stamp = database.start(tid)
+                    sid, stamp = (None, "") if self.replay else database.start(tid)
                     self.sessions[tid] = sid
                     self.started[tid] = stamp
                     self.session_started_ts[tid] = now
@@ -436,14 +477,16 @@ class Vision:
             if now - self.last_seen.get(tid, 0) < exit_grace:
                 return True, False, int(now - self.session_started_ts.get(tid, now))
             if tid in self.sessions:
-                database.finish(self.sessions.pop(tid), self.started.pop(tid, ""))
+                self._finish(tid)
             self.session_started_ts.pop(tid, None)
         self.states[tid] = False
         return False, pending, 0
 
     def loop(self):
         worker = ThreadPoolExecutor(1)
-        watching = None
+        explorer = ThreadPoolExecutor(1)  # regarde les tables pendant que l'autre suit les gens
+        watching = looking = None
+        looked_at = 0.0
         watched = ([], 0, 0)
         try:
             prev_ts = time.perf_counter()
@@ -451,6 +494,8 @@ class Vision:
             source_fps = self.cap.get(cv2.CAP_PROP_FPS) if self.video_mode else 0.0
             if not 1.0 <= source_fps <= 240.0:
                 source_fps = 0.0
+            restarted = False
+            position = 0  # numéro de l'image dans le fichier
             while self.running:
                 if source_fps:
                     # Fichier vidéo lu en temps réel, sinon les durées d'occupation sont fausses :
@@ -460,18 +505,24 @@ class Vision:
                         time.sleep((frames_read - due) / source_fps)
                     while frames_read + 1 < due and self.cap.grab():
                         frames_read += 1
+                        position += 1
                 frames_read += 1
+                position += 1
                 ok, frame = self.cap.read()
                 if not ok or frame is None:
                     if self.video_mode and self.get_config().get("loop_video", True):
                         if watching is not None:
                             watching.result()
                             watching = None
-                        self._close_all_sessions()
+                        if self.get_config().get("model_mode") == "auto":
+                            self._start_replay()
+                        else:
+                            self._close_all_sessions()
                         self._reset_tracker()
                         self.registry.clear_votes()
-                        self.guests = GuestCounter()
+                        restarted = True
                         self.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                        position = 1
                         clock_start, frames_read = time.perf_counter(), 1
                         ok, frame = self.cap.read()
                     if not ok or frame is None:
@@ -494,8 +545,13 @@ class Vision:
                         if watching is not None:
                             watching.result()
                             watching = None
+                        if looking is not None:
+                            looking[0].result()
+                            looking = None
                         watched = ([], 0, 0)
                         self._search_tables(frame, device)
+                        self.position = position - 1
+                        restarted = False
                         clock_start, frames_read = time.perf_counter(), 1
                         continue
                     first_load = self.auto_people is None
@@ -526,9 +582,30 @@ class Vision:
                     if watching is not None and watching.done():
                         watched, watching = watching.result(), None
                         self._count_analysis()
+                    if self._follow_camera(frame, restarted, position - 1):
+                        if watching is not None:
+                            watching.result()
+                            watching = None
+                        watched = ([], 0, 0)
+                        self._leave_room()
+                        looked_at = 0.0
+                    restarted = False
+                    if looking is not None and looking[0].done():
+                        found, visit = looking[0].result(), looking[1]
+                        looking = None
+                        with self.lock:
+                            self.rooms.learn(visit, found)
+                    if looking is None and now - looked_at >= AUTO_LOOK_EVERY and self.plan is None and self.rooms.wants_look():
+                        looked_at = now
+                        looking = (explorer.submit(self.finder.find, [frame.copy()], device), self.rooms.begin_look())
+                    with self.lock:
+                        placed = self._placed_tables()
                     if watching is None:
-                        watching = worker.submit(self._watch_tables, model, frame, cfg, device, now)
+                        watching = worker.submit(
+                            self._watch_tables, model, frame, cfg, device, now, placed, self._camera_place()
+                        )
                     table_data, people_count, staff_count = watched
+                    table_data = self._put_in_place(table_data, placed)
                     occupied = sum(t["occupied"] for t in table_data)
                 elif model_mode == "table_states":
                     result = model.predict(
@@ -750,7 +827,10 @@ class Vision:
                 with self.lock:
                     self.raw_frame = frame.copy()
                     self.frame = out
+                    self.frame_number += 1
+                    self.outlines = {t["id"]: t["polygon"] for t in table_data if "polygon" in t}
                     self.stats = {
+                        "exploring": model_mode == "auto" and self.plan is None and self.rooms.current.looks == 0,
                         "people": people_count,
                         "seated": seated,
                         "seats": int(seats),
@@ -773,6 +853,7 @@ class Vision:
             self.running = False
         finally:
             worker.shutdown(wait=True)
+            explorer.shutdown(wait=True)
             self._close_all_sessions()
 
     def _count_analysis(self):
@@ -819,14 +900,90 @@ class Vision:
                 last = time.time()
         return frames
 
+    @staticmethod
+    def _same_view(first, frames):
+        """Ne garde que les images prises du même point de vue : ailleurs, les tables ont bougé."""
+        start = small_gray(first)
+        kept = []
+        for frame in frames:
+            gray = small_gray(frame)
+            matrix = register(start, gray)
+            if matrix is not None:
+                if shift(matrix, start.shape) < 0.012:
+                    kept.append(frame)
+            elif looks_alike(start, gray) > 0.95:
+                kept.append(frame)
+        # Caméra mobile ou vidéo montée : on part de l'image affichée, la suite complétera.
+        return kept if len(kept) >= 3 else [first]
+
+    def _camera_place(self):
+        if self.plan is not None:
+            return self.plan.steps[self.plan.index(self.position)].matrix
+        return self.rooms.camera.matrix
+
+    def _follow_camera(self, frame, restarted, position):
+        """Déplace les tables avec la caméra. Renvoie True si un nouveau plan commence."""
+        with self.lock:
+            before, self.position = self.position, position
+            if self.plan is not None:
+                old, new = (self.plan.shot(self.plan.index(p)) for p in (before, position))
+                return old != new or restarted and self.plan.shots[new].moved
+            if not restarted:
+                return self.rooms.follow(frame)
+            return self.rooms.restart(frame)
+
+    def _leave_room(self):
+        """Nouveau plan : les gens et les tables de l'ancien ne sont plus à l'écran."""
+        self._close_all_sessions()
+        self._reset_tracker()
+        self.guests = GuestCounter()
+        self.still = Stillness()
+        self.heat[:] = 0
+
+    @staticmethod
+    def _put_in_place(rows, placed):
+        """Remet les résultats de la dernière analyse sur l'image courante."""
+        where = {table.id: polygon for table, polygon in placed}
+        out = []
+        for row in rows:
+            polygon = where.get(row["id"])
+            if polygon is not None:
+                xs, ys = zip(*polygon)
+                out.append({**row, "polygon": polygon, "box": [min(xs), min(ys), max(xs), max(ys)]})
+        return out
+
+    def _read_ahead(self, device) -> bool:
+        """Vidéo courte : trouve les tables de toutes ses images avant de la montrer."""
+        path = Path(self.last_value.strip() or "data/restaurant.mp4")
+
+        def progress(part):
+            self.search_step = [int(100 * part), 100]
+            return self.running
+
+        progress(0)
+        plan = make_plan(path if path.is_absolute() else ROOT / path, self.finder, device, progress)
+        if plan is None:
+            return False
+        self._close_all_sessions()
+        with self.lock:
+            self.guests = GuestCounter()
+            self.still = Stillness()
+            self.plan = plan
+        return True
+
     def _search_tables(self, frame, device):
         """Cherche les tables de la salle affichée, en repartant de zéro."""
         self.search_wanted = False
         with self.lock:
             self.search_step = [0, AUTO_LOOKS]
+            self.plan = None
             self.raw_frame = self.frame = frame.copy()
+            self.outlines = {}
+            self.frame_number += 1
         try:
-            frames = self._sample_frames(frame)
+            if self.video_mode and self._read_ahead(device):
+                return
+            frames = self._same_view(frame, self._sample_frames(frame))
 
             def progress(done):
                 self.search_step = [done, len(frames)]
@@ -837,35 +994,44 @@ class Vision:
             self._close_all_sessions()
             with self.lock:
                 self.guests = GuestCounter()
-                self.auto_tables = [
-                    {"id": f"T{i}", "name": f"Table {i:02d}", "polygon": t["polygon"], "seats": t["seats"]}
-                    for i, t in enumerate(found, 1)
-                ]
+                self.still = Stillness()
+                self.rooms = Rooms()
+                self.rooms.follow(frame)
+                self.rooms.fill(found, len(frames))
         finally:
             self.search_step = None
 
-    def _watch_tables(self, model, frame, cfg, device, now):
+    def _watch_tables(self, model, frame, cfg, device, now, placed, place):
         """Associe chaque client à une table. Renvoie (tables, clients visibles, serveurs visibles)."""
         h, w = frame.shape[:2]
         ignore_staff = bool(cfg.get("ignore_staff", True))
         min_presence = float(cfg.get("min_presence_seconds", 2.5))
         exit_grace = max(AUTO_EXIT_GRACE, float(cfg.get("exit_grace_seconds", 2.5)))
-        with self.lock:
-            tables = list(self.auto_tables)
+        tables = [{"id": t.id, "name": t.name, "seats": t.seats, "polygon": polygon} for t, polygon in placed]
         polygons = [np.float32(t["polygon"]) * np.float32([w, h]) for t in tables]
         polygons = [cv2.convexHull(p).reshape(-1, 2) for p in polygons]
 
         tracked = self._track_people(model, frame, AUTO_PEOPLE_CONF, AUTO_PEOPLE_SIZE, device)
         if ignore_staff:
             self._score_staff(frame, tracked, cfg, device, now)
+        self.rooms.camera.people = [(x0 / w, y0 / h, x1 / w, y1 / h) for (x0, y0, x1, y1), _ in tracked]
         counts = [0] * len(tables)
         clients = staff = 0
         radius = max(8, min(w, h) // 48)
-        for box, tid in tracked:
-            seat = table_of(box, polygons)
+        back = np.linalg.inv(place)
+        spots = [
+            warp([[x0 / w, y0 / h], [x1 / w, y1 / h]], back, (h, w)).ravel()
+            for (x0, y0, x1, y1), _ in tracked
+        ]
+        settled = self.still.update(spots, now)
+        seats = [table_of(box, polygons, w) if still else None for (box, _), still in zip(tracked, settled)]
+        for index, ((box, tid), seat) in enumerate(zip(tracked, seats)):
             if ignore_staff and tid is not None:
                 self.staff_filter.at_table(tid, tables[seat]["id"] if seat is not None else None, now)
                 self.staff_filter.sit(tid, tables[seat]["id"] if seat is not None else None, now)
+                if self._stands_over(index, tracked, seats) and self.staff_filter.look(tid) >= 0.5:
+                    staff += 1
+                    continue
                 if self.staff_filter.is_staff(tid) and not self.staff_filter.is_settled(tid):
                     staff += 1
                     self.unique_ids.discard(int(tid))
@@ -877,7 +1043,12 @@ class Vision:
                 counts[seat] += 1
             cv2.circle(self.heat, (int((box[0] + box[2]) / 2), int(min(h - 1, box[3] - 4))), radius, 1.0, -1)
 
+        on_screen = {t["id"] for t in tables}
+        for gone in [i for i in self.sessions if i not in on_screen]:
+            self._update_session_state(gone, False, now, min_presence, exit_grace)
         rows = []
+        if self.still.just_started(now):
+            min_presence = 0.0  # ils étaient assis avant le début de la vidéo
         for table, count in zip(tables, counts):
             guests = self.guests.update(table["id"], count, now)
             busy, pending, seconds = self._update_session_state(
@@ -899,6 +1070,15 @@ class Vision:
                 }
             )
         return rows, clients, staff
+
+    @staticmethod
+    def _stands_over(index, tracked, seats) -> bool:
+        """Vrai si la personne dépasse nettement quelqu'un d'assis à la même table : elle sert."""
+        if seats[index] is None:
+            return False
+        x0, y0, x1, y1 = tracked[index][0]
+        others = [box for i, (box, _) in enumerate(tracked) if i != index and seats[i] == seats[index]]
+        return any(y1 - y0 > 1.4 * (b[3] - b[1]) and y0 < b[1] - 0.3 * (b[3] - b[1]) for b in others)
 
     def _render_heatmap(self):
         if self.heat is None or self.raw_frame is None:
@@ -925,15 +1105,26 @@ class Vision:
             if not self.running:
                 return None
             img = self._render_heatmap() if heat else self.frame
-            if img is None:
-                return None
-            if img.shape[1] > 1600:
-                img = cv2.resize(img, None, fx=1600 / img.shape[1], fy=1600 / img.shape[1], interpolation=cv2.INTER_AREA)
-            ok, b = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
-            if not ok:
-                self.error = "Impossible d'encoder l'image en JPEG."
-                return None
-            return b.tobytes()
+        return self._encode(img)
+
+    def live_frame(self, last):
+        """(numéro, JPEG, contours des tables sur cette image), ou une image vide si rien de nouveau."""
+        with self.lock:
+            number, img, outlines = self.frame_number, self.frame, self.outlines
+        if number == last or img is None:
+            return last, None, {}
+        return number, self._encode(img), outlines
+
+    def _encode(self, img):
+        if img is None:
+            return None
+        if img.shape[1] > 1600:
+            img = cv2.resize(img, None, fx=1600 / img.shape[1], fy=1600 / img.shape[1], interpolation=cv2.INTER_AREA)
+        ok, b = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
+        if not ok:
+            self.error = "Impossible d'encoder l'image en JPEG."
+            return None
+        return b.tobytes()
 
     def editor_frame_jpeg(self, video_path=""):
         with self.lock:
