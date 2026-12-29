@@ -100,6 +100,11 @@ class StaffFilter:
         track = self.tracks.get(track_id)
         return bool(track and (track.staff or len(track.visited) >= self.tables_for_staff))
 
+    def look(self, track_id: int | None) -> float:
+        """Ressemblance moyenne avec un serveur, 0 si la personne n'a pas encore été jugée."""
+        track = self.tracks.get(track_id)
+        return sum(track.scores) / len(track.scores) if track and track.scores else 0.0
+
     def is_pending(self, track_id: int | None) -> bool:
         """Vrai tant que l'apparence de la personne n'a pas été assez observée."""
         track = self.tracks.get(track_id)

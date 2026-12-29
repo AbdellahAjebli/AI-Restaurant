@@ -169,15 +169,24 @@ class TableFinder:
         """Tables vues de façon stable sur plusieurs images. Contours normalisés entre 0 et 1."""
         if not frames:
             return []
-        scale = min(1.0, WORK_WIDTH / frames[0].shape[1])
-        if scale < 1:
-            frames = [cv2.resize(f, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA) for f in frames]
+        frames = [self.fit(f) for f in frames]
         h, w = frames[0].shape[:2]
         looks = []
         for frame in frames:
             looks.append(self.look(frame, device))
             if not progress(len(looks)):  # analyse arrêtée pendant la recherche
                 return []
+        return self.combine(looks, w, h)
+
+    @staticmethod
+    def fit(frame):
+        scale = min(1.0, WORK_WIDTH / frame.shape[1])
+        if scale == 1:
+            return frame
+        return cv2.resize(frame, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+
+    def combine(self, looks, w, h) -> list[dict]:
+        """Tables d'un même point de vue, à partir de plusieurs regards."""
         tables = self._merge(looks, w, h)
         self._count_seats(tables, looks)
         tables.sort(key=lambda t: (round(float(t.polygon[:, 1].mean()) / (0.12 * h)), float(t.polygon[:, 0].mean())))
@@ -188,6 +197,7 @@ class TableFinder:
                     for x, y in t.polygon
                 ],
                 "seats": t.seats,
+                "score": round(float(t.score), 3),
             }
             for t in tables
         ]
@@ -216,7 +226,7 @@ class TableFinder:
             seen = len({v[0] for v in table.views})
             if seen < needed or table.score < (0.2 if seen > 1 else 0.25):
                 continue
-            if any(_overlap(table.polygon, k.polygon) > 0.45 for k in kept):
+            if any(_overlap(table.polygon, k.polygon) > 0.25 for k in kept):
                 continue
             kept.append(table)
         return kept

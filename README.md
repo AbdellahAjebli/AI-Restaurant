@@ -8,6 +8,8 @@ Application web de **vision artificielle** pour surveiller l'occupation d'un res
 
 C'est tout. L'application cherche les tables toute seule, les dessine sur l'image (vert libre, rouge occupée), compte les clients assis à chaque table et mesure leur temps. La recherche repart de zéro à chaque nouvelle vidéo.
 
+Une vidéo de moins de 3 minutes est d'abord lue une fois en entier, ce qui prend 20 à 60 secondes sans carte graphique. Les tables sont ainsi au bon endroit sur chaque image, même si la caméra bouge ou si le montage change de plan. Une vidéo plus longue ou une caméra en direct est suivie au fur et à mesure, avec quelques secondes de retard après un changement de plan.
+
 ## Fonctionnalités actuelles
 - **Mode automatique** : tables, places et clients trouvés sans zone à dessiner ni réglage (`app/autotables.py`, `app/seating.py`). La correction à la main reste possible en bas de page.
 - **Détection & tracking temps réel** avec **YOLO11** (`yolo11n.pt`) et OpenCV (identifiants uniques + compteur de FPS).
@@ -40,6 +42,9 @@ AI_Restaurant/
 │   ├── main.py          # API FastAPI & streaming MJPEG
 │   ├── vision.py        # Pipeline YOLO11, tracking, zones, heatmap
 │   ├── autotables.py    # Trouve les tables d'une salle inconnue
+│   ├── camera.py        # Mesure les mouvements de caméra et les changements de plan
+│   ├── rooms.py         # Déplace les tables avec la caméra, plan par plan
+│   ├── scout.py         # Première lecture des vidéos courtes
 │   ├── seating.py       # Associe chaque client à une table et lisse le compte
 │   ├── staff.py         # Sépare les serveurs des clients
 │   ├── table_tracker.py # Identité stable des tables (mode table_states)
@@ -92,6 +97,10 @@ Mesure sur 12 photos de salles d'Open Images, jamais utilisées pour les réglag
 | **Total** | **58** | **45 (78 %)** | **5** |
 
 Ce qui marche le mieux : une caméra fixe, en hauteur, avec des tables bien visibles. Les tables cachées par des chaises ou des clients sont souvent manquées. Un miroir ou un comptoir peut être pris pour une table. Le nombre de places vient des chaises visibles : c'est une estimation.
+
+Seule une personne restée environ une seconde au même endroit est comptée : les passants ne le sont pas. Une vidéo qui recommence en boucle n'enregistre pas les visites deux fois.
+
+Le résultat reste faible sur les plans filmés à la main en marchant et sur les gros plans d'une seule table, où elle peut être coupée en morceaux.
 
 Une personne qui reste à une seule table est comptée comme cliente, même si sa tenue ressemble à celle d'un serveur : le modèle d'apparence se trompe souvent dans une salle sombre. Un serveur qui reste longtemps à la même table peut donc être compté.
 
