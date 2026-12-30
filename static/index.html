@@ -3,15 +3,38 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <meta name="theme-color" content="#0f1214">
+  <meta name="theme-color" content="#7a1230">
   <title>AI Restaurant</title>
   <link rel="preload" href="/static/fonts/figtree.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="/static/fonts/gabarito.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
   <header class="top">
-    <a class="brand" href="/">AI Restaurant</a>
-    <p class="status" id="status" data-on="false">Hors service</p>
+    <div class="bar-top">
+      <a class="brand" href="/">AI Restaurant</a>
+      <nav class="tabs" aria-label="Pages">
+        <a href="#salle">La salle</a>
+        <a href="#bilan">Bilan</a>
+        <a href="#zones">Corriger les tables</a>
+        <a href="#reglages">Réglages</a>
+      </nav>
+      <p class="status" id="status" data-on="false">Hors service</p>
+    </div>
+    <dl class="counts" aria-label="Occupation du restaurant">
+      <div><dt>Tables occupées</dt><dd data-k="tables">0/0</dd></div>
+      <div><dt>Clients assis</dt><dd data-k="guests">0/0</dd></div>
+      <div><dt>Serveurs visibles</dt><dd data-k="staff">0</dd></div>
+      <div class="fill"><dt>Remplissage</dt><dd data-k="rate">0 %</dd><div class="meter"><i data-k="bar"></i></div></div>
+    </dl>
+  </header>
+  <div class="cloth" aria-hidden="true"></div>
+
+  <main>
+    <h1 class="sr">Occupation du restaurant en direct</h1>
+    <p id="message" class="message" role="status"></p>
+
+    <section class="page" id="salle">
     <form class="source" id="sourceForm">
       <label class="sr" for="source">Type de source</label>
       <select id="source">
@@ -28,13 +51,9 @@
       <label class="btn quiet" for="uploadInput">Importer</label>
       <input type="file" id="uploadInput" accept="video/*,image/*" class="sr">
     </form>
-  </header>
 
-  <main>
-    <h1 class="sr">Occupation du restaurant en direct</h1>
-    <p id="message" class="message" role="status"></p>
-
-    <section class="live" id="live">
+      <div class="live" id="live">
+      <div class="stage">
       <div class="screen" id="screen">
         <canvas id="picture" role="img" aria-label="Image de la caméra" hidden></canvas>
         <img id="feed" alt="Image de la caméra" hidden>
@@ -43,19 +62,11 @@
         <div class="panel" id="panel" hidden>
           <h2>Occupation du restaurant</h2>
           <dl>
-            <div><dt>Tables</dt><dd id="pTables">0/0</dd></div>
-            <div><dt>Clients assis</dt><dd id="pGuests">0/0</dd></div>
-            <div><dt>Remplissage</dt><dd id="pRate">0 %</dd></div>
+            <div><dt>Tables</dt><dd data-k="tables">0/0</dd></div>
+            <div><dt>Clients assis</dt><dd data-k="guests">0/0</dd></div>
+            <div><dt>Remplissage</dt><dd data-k="rate">0 %</dd></div>
           </dl>
-          <div class="meter"><i id="pBar"></i></div>
-        </div>
-
-        <p class="legend" id="legend" hidden><span data-s="free">Libre</span><span data-s="occupied">Occupée</span></p>
-
-        <div class="tools" id="tools" hidden>
-          <button type="button" class="quiet" id="heatBtn" aria-pressed="false">Zones de passage</button>
-          <button type="button" class="quiet" id="againBtn">Chercher les tables à nouveau</button>
-          <button type="button" class="quiet" id="fullBtn">Plein écran</button>
+          <div class="meter"><i data-k="bar"></i></div>
         </div>
 
         <div class="search" id="search" role="status" hidden>
@@ -68,15 +79,25 @@
           <span id="dropText">Les tables et les clients sont trouvés tout seuls. Tu peux aussi cliquer ici pour choisir un fichier.</span>
         </label>
       </div>
+      <div class="under">
+        <p class="legend" id="legend" hidden><span data-s="free">Libre</span><span data-s="occupied">Occupée</span></p>
+        <div class="tools" id="tools" hidden>
+          <button type="button" class="quiet" id="heatBtn" aria-pressed="false">Zones de passage</button>
+          <button type="button" class="quiet" id="againBtn">Chercher à nouveau</button>
+          <button type="button" class="quiet" id="fullBtn">Plein écran</button>
+        </div>
+      </div>
+      </div>
 
       <aside class="tables" aria-labelledby="tablesTitle">
-        <h2 id="tablesTitle">Tables</h2>
+        <h2 id="tablesTitle">Plan des tables</h2>
         <ul id="tableList"></ul>
         <p class="hint" id="tech"></p>
       </aside>
+      </div>
     </section>
 
-    <section class="report" id="bilan">
+    <section class="page" id="bilan" hidden>
       <div class="head">
         <h2>Bilan du service</h2>
         <a class="btn quiet" href="/api/history/export">Exporter en CSV</a>
@@ -107,8 +128,8 @@
       </div>
     </section>
 
-    <details class="more" id="zones">
-      <summary>Corriger les tables à la main</summary>
+    <section class="page" id="zones" hidden>
+      <div class="head"><h2>Corriger les tables à la main</h2></div>
       <p class="hint">Facultatif. Si une table manque ou si un nombre de places est faux, corrige-le ici. En mode automatique, la correction vaut pour la salle affichée.</p>
       <div class="editor">
         <div class="canvas">
@@ -133,10 +154,10 @@
           <p id="editorMsg" class="hint" role="status"></p>
         </div>
       </div>
-    </details>
+    </section>
 
-    <details class="more" id="reglages">
-      <summary>Réglages avancés</summary>
+    <section class="page" id="reglages" hidden>
+      <div class="head"><h2>Réglages avancés</h2></div>
       <p class="hint">Rien à changer en mode automatique. Ces réglages servent surtout aux deux autres modes.</p>
       <div class="settings-grid">
           <label>Mode de détection
@@ -206,7 +227,7 @@
         <button type="button" id="saveSettingsBtn">Appliquer les réglages</button>
         <span id="settingsMsg" class="hint" role="status"></span>
       </div>
-    </details>
+    </section>
   </main>
 
   <script src="/static/dashboard.js"></script>

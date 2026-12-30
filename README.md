@@ -11,7 +11,7 @@ C'est tout. L'application cherche les tables toute seule, les dessine sur l'imag
 Une vidéo de moins de 3 minutes est d'abord lue une fois en entier, ce qui prend 20 à 60 secondes sans carte graphique. Les tables sont ainsi au bon endroit sur chaque image, même si la caméra bouge ou si le montage change de plan. Une vidéo plus longue ou une caméra en direct est suivie au fur et à mesure, avec quelques secondes de retard après un changement de plan.
 
 ## Fonctionnalités actuelles
-- **Mode automatique** : tables, places et clients trouvés sans zone à dessiner ni réglage (`app/autotables.py`, `app/seating.py`). La correction à la main reste possible en bas de page.
+- **Mode automatique** : tables, places et clients trouvés sans zone à dessiner ni réglage (`app/autotables.py`, `app/seating.py`). La correction à la main reste possible dans l'onglet « Corriger les tables ».
 - **Détection & tracking temps réel** avec **YOLO11** (`yolo11n.pt`) et OpenCV (identifiants uniques + compteur de FPS).
 - **Anti-faux positifs** : présence minimale configurable (`min_presence_seconds`) avant d'ouvrir une session d'occupation, et délai de grâce (`exit_grace_seconds`) avant libération.
 - **Correction manuelle** des tables et du nombre de places dans le navigateur.
@@ -50,7 +50,7 @@ AI_Restaurant/
 │   ├── table_tracker.py # Identité stable des tables (mode table_states)
 │   └── database.py      # SQLite, sessions, statistiques & export CSV
 ├── static/
-│   ├── index.html       # Tableau de bord + éditeur de zones
+│   ├── index.html       # Les quatre pages : salle, bilan, correction, réglages
 │   ├── style.css
 │   ├── fonts/           # Polices embarquées (fonctionne hors ligne)
 │   └── dashboard.js
