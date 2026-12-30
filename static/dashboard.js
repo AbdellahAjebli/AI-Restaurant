@@ -94,6 +94,8 @@ el("uploadInput").addEventListener("change", async evt => {
   evt.target.value = "";
 });
 
+const show = (key, text) => document.querySelectorAll(`[data-k="${key}"]`).forEach(n => { n.textContent = text; });
+
 function say(text) {
   el("message").textContent = text;
 }
@@ -296,12 +298,12 @@ function renderChart() {
   const pts = timeline.map((p, i) => `${x(i).toFixed(1)},${y(p.rate).toFixed(1)}`).join(" ");
   const last = timeline.length - 1;
   svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
-  svg.innerHTML = [0, 50, 100].map(v => `<path d="M${L} ${y(v)}H${W - R}" stroke="#2b3236"/><text x="0" y="${y(v) + 5}" fill="#9aa5ab">${v} %</text>`).join("")
-    + `<polygon points="${L},${y(0)} ${pts} ${W - R},${y(0)}" fill="#ff5b45" opacity=".16"/>
-    <polyline points="${pts}" fill="none" stroke="#ff5b45" stroke-width="2.5" stroke-linejoin="round"/>
-    <path id="cross" stroke="#dfe5e8" d=""/>
-    <circle id="dot" cx="${x(last)}" cy="${y(timeline[last].rate)}" r="5" fill="#ff5b45" stroke="#171b1e" stroke-width="2"/>
-    <text x="${L}" y="${H - 6}" fill="#9aa5ab">${esc(timeline[0].t)}</text><text x="${W - R}" y="${H - 6}" text-anchor="end" fill="#9aa5ab">${esc(timeline[last].t)}</text>`;
+  svg.innerHTML = [0, 50, 100].map(v => `<path d="M${L} ${y(v)}H${W - R}" stroke="#ecd9d8"/><text x="0" y="${y(v) + 5}" fill="#75595f">${v} %</text>`).join("")
+    + `<polygon points="${L},${y(0)} ${pts} ${W - R},${y(0)}" fill="#7a1230" opacity=".12"/>
+    <polyline points="${pts}" fill="none" stroke="#7a1230" stroke-width="3" stroke-linejoin="round"/>
+    <path id="cross" stroke="#75595f" d=""/>
+    <circle id="dot" cx="${x(last)}" cy="${y(timeline[last].rate)}" r="5" fill="#7a1230" stroke="#fff" stroke-width="2"/>
+    <text x="${L}" y="${H - 6}" fill="#75595f">${esc(timeline[0].t)}</text><text x="${W - R}" y="${H - 6}" text-anchor="end" fill="#75595f">${esc(timeline[last].t)}</text>`;
   svg.onpointermove = evt => {
     const i = Math.max(0, Math.min(last, Math.round(((evt.offsetX - L) / (W - L - R)) * last)));
     const tip = el("tip");
@@ -332,11 +334,25 @@ function renderSummary(byTable) {
 
 const STATES = { free: "Libre", occupied: "Occupée", pending: "Installation", dirty: "À nettoyer" };
 
+// Une table vue de dessus : autant de chaises que de places, pleines quand un client y est assis.
+function tablePlan(t) {
+  const seats = Math.max(1, Math.min(12, t.seats || 4));
+  const taken = t.state === "occupied" ? (t.people ?? seats) : 0;
+  const top = Math.ceil(seats / 2), low = seats - top;
+  const wide = Math.max(56, top * 26 + 8), W = Math.max(112, wide + 8), x0 = (W - wide) / 2;
+  const row = (n, y, from) => Array.from({ length: n }, (_, i) =>
+    `<rect x="${x0 + (wide / n) * (i + .5) - 9}" y="${y}" width="18" height="13" rx="5" class="${from + i < taken ? "taken" : "seat"}"/>`).join("");
+  return `<svg viewBox="0 0 ${W} 84" aria-hidden="true">${row(top, 5, 0)}${row(low, 66, top)}
+    <rect x="${x0}" y="21" width="${wide}" height="42" rx="7" class="board"/></svg>`;
+}
+
 function renderList(tables, running, exploring) {
-  el("tableList").innerHTML = tables.map(t => `<li data-s="${esc(t.state)}"><b>${esc(t.name)}</b>
-    <span>${t.state === "occupied" ? `${t.people == null ? "Occupée" : plural(t.people, "client")}${t.seats ? ` sur ${plural(t.seats, "place")}` : ""}` : `${STATES[t.state] || "Libre"}${t.seats ? `, ${plural(t.seats, "place")}` : ""}`}</span>
+  const html = tables.map(t => `<li data-s="${esc(t.state)}">${tablePlan(t)}
+    <div><b>${esc(t.name)}</b>
+    <span>${t.state === "occupied" ? `${t.people == null ? "Occupée" : plural(t.people, "client")}${t.seats ? ` sur ${plural(t.seats, "place")}` : ""}` : `${STATES[t.state] || "Libre"}${t.seats ? `, ${plural(t.seats, "place")}` : ""}`}</span></div>
     <time>${t.state === "occupied" ? clock(t.duration_seconds) : ""}</time></li>`).join("")
-    || `<li class="none">${exploring && running ? "Nouveau plan, recherche des tables…" : running ? "Aucune table repérée sur cette image. Ajoute-la dans « Corriger les tables à la main »." : "Elles s'afficheront ici dès que la salle sera analysée."}</li>`;
+    || `<li class="none">${exploring && running ? "Nouveau plan, recherche des tables…" : running ? "Aucune table repérée sur cette image. Ajoute-la dans « Corriger les tables »." : "Les tables s'afficheront ici dès que la salle sera analysée."}</li>`;
+  el("tableList").innerHTML = html;
 }
 
 const when = iso => {
@@ -386,10 +402,12 @@ async function refresh() {
 
     const guests = s.seated ?? 0;
     const fill = s.seats ? Math.round((guests / s.seats) * 100) : 0;
-    el("pTables").textContent = `${s.occupied_tables || 0}/${s.total_tables || 0}`;
-    el("pGuests").textContent = `${guests}/${s.seats || 0}`;
-    el("pRate").textContent = `${fill} %`;
-    el("pBar").style.width = `${Math.min(100, fill)}%`;
+    show("tables", ready ? `${s.occupied_tables || 0}/${s.total_tables || 0}` : "0/0");
+    show("guests", !ready ? "0/0" : auto ? `${guests}/${s.seats || 0}` : "–");
+    show("staff", ready ? s.staff ?? "–" : 0);
+    const rate = !ready ? 0 : auto ? fill : Math.round(s.occupancy_rate || 0);
+    show("rate", `${rate} %`);
+    document.querySelectorAll('[data-k="bar"]').forEach(b => { b.style.width = `${Math.min(100, rate)}%`; });
 
     renderList(tables, ready, s.exploring);
     el("tech").textContent = ready
@@ -681,9 +699,20 @@ el("editorTableList").addEventListener("input", evt => {
   const i = evt.target.dataset.seats;
   if (i !== undefined) editorTables[Number(i)].seats = parseInt(evt.target.value, 10) || 4;
 });
-el("zones").addEventListener("toggle", () => {
-  if (el("zones").open) loadEditorFrame();
-});
+// Les quatre pages de l'application, choisies par l'adresse (#salle, #bilan…).
+function openPage() {
+  const pages = [...document.querySelectorAll(".page")];
+  const page = pages.find(p => `#${p.id}` === location.hash) || pages[0];
+  pages.forEach(p => { p.hidden = p !== page; });
+  document.querySelectorAll(".tabs a").forEach(a => {
+    if (a.hash === `#${page.id}`) a.setAttribute("aria-current", "page");
+    else a.removeAttribute("aria-current");
+  });
+  scrollTo(0, 0);
+  if (page.id === "zones") loadEditorFrame();
+  if (page.id === "bilan") renderChart();
+}
+addEventListener("hashchange", openPage);
 const screenBox = el("screen");
 ["dragover", "dragleave", "drop"].forEach(name => screenBox.addEventListener(name, evt => {
   evt.preventDefault();
@@ -695,6 +724,7 @@ new ResizeObserver(() => {
   renderChart();
 }).observe(screenBox);
 
+openPage();
 sourceField();
 loadVideos();
 loadModels();
