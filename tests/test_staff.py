@@ -96,5 +96,15 @@ class PersonCropTest(unittest.TestCase):
         self.assertEqual(crop.shape[0], crop.shape[1])
 
 
+class TurnedBackTest(unittest.TestCase):
+    def test_waiter_seen_from_behind_stays_a_waiter(self):
+        staff = StaffFilter()
+        for i in range(12):
+            staff.add_score(1, 0.98, 0.8, i * 0.4)
+        for i in range(12, 17):
+            staff.add_score(1, 0.05, 0.8, i * 0.4)
+        self.assertTrue(staff.is_staff(1))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -15,7 +15,7 @@ from app.autotables import TableFinder
 from app.camera import looks_alike, register, shift, small_gray, warp
 from app.rooms import Rooms
 from app.scout import make_plan
-from app.seating import GuestCounter, Stillness, table_of
+from app.seating import STANDING_RATIO, GuestCounter, HiddenGuests, Stillness, drop_doubles, join_neighbours, table_of
 from app.staff import STAFF_LABEL, StaffFilter, only_staff_at, person_crop
 from app.table_tracker import TableRegistry
 
@@ -149,6 +149,7 @@ class Vision:
         self.rooms = Rooms()
         self.guests = GuestCounter()
         self.still = Stillness()
+        self.hidden = HiddenGuests()
         self.replay = False
         self.plan = None  # tables de chaque image, connues d'avance pour une vidéo courte
         self.position = 0
@@ -378,6 +379,7 @@ class Vision:
             self.rooms = Rooms()
             self.guests = GuestCounter()
             self.still = Stillness()
+            self.hidden = HiddenGuests()
             self.replay = False
             self.plan = None
             self.outlines = {}
@@ -938,6 +940,7 @@ class Vision:
         self._reset_tracker()
         self.guests = GuestCounter()
         self.still = Stillness()
+        self.hidden = HiddenGuests()
         self.heat[:] = 0
 
     @staticmethod
@@ -968,6 +971,7 @@ class Vision:
         with self.lock:
             self.guests = GuestCounter()
             self.still = Stillness()
+            self.hidden = HiddenGuests()
             self.plan = plan
         return True
 
@@ -995,6 +999,7 @@ class Vision:
             with self.lock:
                 self.guests = GuestCounter()
                 self.still = Stillness()
+                self.hidden = HiddenGuests()
                 self.rooms = Rooms()
                 self.rooms.follow(frame)
                 self.rooms.fill(found, len(frames))
@@ -1011,7 +1016,7 @@ class Vision:
         polygons = [np.float32(t["polygon"]) * np.float32([w, h]) for t in tables]
         polygons = [cv2.convexHull(p).reshape(-1, 2) for p in polygons]
 
-        tracked = self._track_people(model, frame, AUTO_PEOPLE_CONF, AUTO_PEOPLE_SIZE, device)
+        tracked = drop_doubles(self._track_people(model, frame, AUTO_PEOPLE_CONF, AUTO_PEOPLE_SIZE, device))
         if ignore_staff:
             self._score_staff(frame, tracked, cfg, device, now)
         self.rooms.camera.people = [(x0 / w, y0 / h, x1 / w, y1 / h) for (x0, y0, x1, y1), _ in tracked]
@@ -1020,16 +1025,26 @@ class Vision:
         radius = max(8, min(w, h) // 48)
         back = np.linalg.inv(place)
         spots = [
-            warp([[x0 / w, y0 / h], [x1 / w, y1 / h]], back, (h, w)).ravel()
+            warp([[x0 / w, y0 / h], [x1 / w, y1 / h]], back, (h, w)).ravel().tolist()
             for (x0, y0, x1, y1), _ in tracked
         ]
-        settled = self.still.update(spots, now)
+        settled = self.still.update(spots, now, [tid for _, tid in tracked])
         seats = [table_of(box, polygons, w) if still else None for (box, _), still in zip(tracked, settled)]
+        if len(tables) == 1:
+            boxes = [box for box, _ in tracked]
+            able = [ok and (b[3] - b[1]) <= STANDING_RATIO * (b[2] - b[0]) for ok, b in zip(settled, boxes)]
+            seats = join_neighbours(boxes, seats, able)
+        guests, passers = [], []
         for index, ((box, tid), seat) in enumerate(zip(tracked, seats)):
+            passers.append((spots[index], tid))
             if ignore_staff and tid is not None:
                 self.staff_filter.at_table(tid, tables[seat]["id"] if seat is not None else None, now)
-                self.staff_filter.sit(tid, tables[seat]["id"] if seat is not None else None, now)
-                if self._stands_over(index, tracked, seats) and self.staff_filter.look(tid) >= 0.5:
+                over = self._stands_over(index, tracked, seats)
+                serving = over == "debout" and self.staff_filter.seemed_staff(tid)
+                serving = serving or over == "derrière" and self.staff_filter.look(tid) >= 0.6
+                # Le temps passé debout à servir ne fait pas de lui un client de cette table.
+                self.staff_filter.sit(tid, tables[seat]["id"] if seat is not None and not serving else None, now)
+                if serving:
                     staff += 1
                     continue
                 if self.staff_filter.is_staff(tid) and not self.staff_filter.is_settled(tid):
@@ -1041,8 +1056,12 @@ class Vision:
                 self.unique_ids.add(int(tid))
             if seat is not None:
                 counts[seat] += 1
+                passers.pop()
+                guests.append((spots[index], tables[seat]["id"], tid))
             cv2.circle(self.heat, (int((box[0] + box[2]) / 2), int(min(h - 1, box[3] - 4))), radius, 1.0, -1)
 
+        behind = self.hidden.update(guests, passers, now)
+        counts = [count + behind.count(t["id"]) for t, count in zip(tables, counts)]
         on_screen = {t["id"] for t in tables}
         for gone in [i for i in self.sessions if i not in on_screen]:
             self._update_session_state(gone, False, now, min_presence, exit_grace)
@@ -1072,13 +1091,22 @@ class Vision:
         return rows, clients, staff
 
     @staticmethod
-    def _stands_over(index, tracked, seats) -> bool:
-        """Vrai si la personne dépasse nettement quelqu'un d'assis à la même table : elle sert."""
+    def _stands_over(index, tracked, seats) -> str:
+        """« debout » si la personne dépasse nettement quelqu'un d'assis à la même table, « derrière » si le doute est permis."""
         if seats[index] is None:
-            return False
+            return ""
         x0, y0, x1, y1 = tracked[index][0]
-        others = [box for i, (box, _) in enumerate(tracked) if i != index and seats[i] == seats[index]]
-        return any(y1 - y0 > 1.4 * (b[3] - b[1]) and y0 < b[1] - 0.3 * (b[3] - b[1]) for b in others)
+        found = ""
+        for i, (b, _) in enumerate(tracked):
+            if i == index or seats[i] != seats[index]:
+                continue
+            tall, above = (y1 - y0) / (b[3] - b[1]), (b[1] - y0) / (b[3] - b[1])
+            if tall > 1.4 and above > 0.3:
+                return "debout"
+            # Derrière la table, ses jambes sont cachées. Mais vu de haut, un client du fond a aussi la tête plus haut.
+            if tall > 0.85 and above > 0.55:
+                found = "derrière"
+        return found
 
     def _render_heatmap(self):
         if self.heat is None or self.raw_frame is None:

@@ -36,6 +36,8 @@ class _Track:
     last_scored: float = float("-inf")
     scores: deque = field(default_factory=lambda: deque(maxlen=15))
     staff: bool = False
+    judged: int = 0  # images jugées depuis le début du suivi
+    clear: int = 0  # dont celles où la tenue de serveur est très nette
     table: str | None = None
     table_since: float = 0.0
     visited: set = field(default_factory=set)
@@ -64,10 +66,14 @@ class StaffFilter:
         track = self._track(track_id, now)
         track.last_scored = now
         track.scores.append(float(staff_probability))
+        track.judged += 1
+        track.clear += staff_probability >= 0.9
         if len(track.scores) >= self.min_scores:
             mean = sum(track.scores) / len(track.scores)
             # Il faut baisser nettement sous le seuil pour redevenir client : pas de clignotement.
-            track.staff = mean >= (threshold - 0.1 if track.staff else threshold)
+            # De dos ou coupé par le bord, un serveur bien reconnu reste un serveur.
+            known = track.staff and track.clear >= 8 and track.clear >= 0.7 * track.judged
+            track.staff = known or mean >= (threshold - 0.1 if track.staff else threshold)
 
     def at_table(self, track_id: int, table_id: str | None, now: float) -> None:
         track = self._track(track_id, now)
@@ -104,6 +110,11 @@ class StaffFilter:
         """Ressemblance moyenne avec un serveur, 0 si la personne n'a pas encore été jugée."""
         track = self.tracks.get(track_id)
         return sum(track.scores) / len(track.scores) if track and track.scores else 0.0
+
+    def seemed_staff(self, track_id: int | None) -> bool:
+        """Vrai si la personne a eu l'air d'un serveur, au moins sur deux images nettes."""
+        track = self.tracks.get(track_id)
+        return bool(track and (track.clear >= 2 or self.look(track_id) >= 0.5))
 
     def is_pending(self, track_id: int | None) -> bool:
         """Vrai tant que l'apparence de la personne n'a pas été assez observée."""
