@@ -104,6 +104,8 @@ Le résultat reste faible sur les plans filmés à la main en marchant et sur le
 
 Une personne qui reste à une seule table est comptée comme cliente, même si sa tenue ressemble à celle d'un serveur : le modèle d'apparence se trompe souvent dans une salle sombre. Un serveur qui reste longtemps à la même table peut donc être compté.
 
+Pour ne pas fausser le nombre de clients, l'application fusionne les deux boîtes d'une même personne, garde un client caché par un serveur debout, et ne compte pas quelqu'un qui marche près d'une table (`app/seating.py`). En gros plan, ou quand la table est presque entièrement cachée, le nombre peut rester inexact.
+
 ## Résultats du modèle livré
 Ce modèle (`best.pt`) sert au mode « État des tables », choisi dans les réglages avancés.
 
